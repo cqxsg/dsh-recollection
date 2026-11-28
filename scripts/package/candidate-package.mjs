@@ -31,7 +31,7 @@ export async function verifyPackage(root, expectedPackage, forbiddenPaths = [], 
     }
   } else {
     assert.notEqual(pkg.private, true, 'Private package cannot be published');
-    assert.equal(pkg.engines.dsh, '>=0.2.1-rc.1 <0.2.2-0 || >=0.2.2-alpha.3 <0.3.0-0');
+    assert.equal(pkg.engines.dsh, '>=0.2.1-rc.1 <0.2.2-0 || >=0.2.2-alpha.3');
     for (const [name, range] of Object.entries(pkg.peerDependencies)) {
       if (isDshPeer(name)) assert.equal(range, pkg.engines.dsh, `DSH peer range differs: ${name}`);
     }
@@ -57,7 +57,7 @@ export async function verifyPackage(root, expectedPackage, forbiddenPaths = [], 
     assert.ok(meta.description.trim(), `Empty localized description: ${path}`);
     if (path === 'locale/en.json') assert.equal(meta.description, pkg.description, 'English description differs from manifest');
   }
-  for (const path of ['lib/client.js', 'lib/native/manifest.json', 'lib/native/worker.exe', 'README.md', 'LICENSE']) assert.ok(names.includes(path), `Missing ${path}`);
+  for (const path of ['lib/client.js', 'lib/zod-LICENSE.txt', 'lib/native/manifest.json', 'lib/native/worker.exe', 'README.md', 'LICENSE']) assert.ok(names.includes(path), `Missing ${path}`);
   const license = await readFile(join(root, 'LICENSE'), 'utf8');
   assert.match(license, /Apache License\s+Version 2\.0, January 2004/);
   assert.match(license, /END OF TERMS AND CONDITIONS/);

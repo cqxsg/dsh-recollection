@@ -2,7 +2,7 @@ import { Service, type Context } from '@deepseek-ai/cordis';
 import { HarnessError } from '@deepseek-ai/dsh-llm';
 import { defineDomain, domainTable, type KvTable } from '@deepseek-ai/dsh-storage-domain';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
-import { z } from 'zod';
+import { z } from 'dsh-recollection-zod';
 import { resolveCallIdentity, type InteractionIdentity, type CallIdentity } from '../runtime/identity.js';
 
 const integer = z.number().int().nonnegative();

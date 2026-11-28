@@ -42,20 +42,21 @@ await build({
 
 // rc.4 browser bundles register a lazy CJS factory; they are not ESM scripts.
 // Cordis must come from the page's singleton module table, never be bundled.
+const clientExternals = ['@deepseek-ai/cordis', ...(pkg.dsh.client.external ?? [])];
 const client = await build({
   ...common,
   entryPoints: ['src/client/index.ts'],
   outfile: 'lib/client.js',
   platform: 'browser',
   format: 'cjs',
-  external: ['@deepseek-ai/cordis', 'zod', ...(pkg.dsh.client.external ?? [])],
+  external: clientExternals,
   metafile: true,
   write: false,
   banner: { js: `window.__ModuleLoader__.load({ id: ${JSON.stringify(pkg.name)}, factory: (require) => {\nvar module = { exports: {} }; var exports = module.exports;` },
   footer: { js: 'return module.exports;\n} });' },
 });
 // Fail loudly when a future import needs a new module-table declaration.
-const permitted = new Set(['@deepseek-ai/cordis', 'zod', ...(pkg.dsh.client.external ?? [])]);
+const permitted = new Set(clientExternals);
 for (const output of Object.values(client.metafile.outputs)) {
   for (const dependency of output.imports) {
     if (!dependency.external || !permitted.has(dependency.path)) {
@@ -65,3 +66,5 @@ for (const output of Object.values(client.metafile.outputs)) {
 }
 const { writeFile } = await import('node:fs/promises');
 for (const output of client.outputFiles) await writeFile(output.path, output.contents);
+// The browser bundle includes the plugin's private copy of Zod.
+await copyFile(new URL('LICENSE', import.meta.resolve('dsh-recollection-zod/package.json')), join(root, 'lib/zod-LICENSE.txt'));

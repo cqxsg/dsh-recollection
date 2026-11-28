@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-session-projection';
-import { z } from 'zod';
+import { z } from 'dsh-recollection-zod';
 import { recallCommandInput, recallPreview, RECALL_PREVIEWS } from '../shared/recall-command.js';
 
 const previewsSchema = z.record(z.string(), z.string().max(50));

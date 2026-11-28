@@ -21,6 +21,24 @@ test('core import does not resolve the optional commands package', async () => {
   assert.equal(pkg.devDependencies['@deepseek-ai/dsh-commands'], '0.2.1-rc.4');
 });
 
+test('product entry points load without a profile-provided Zod', async () => {
+  assert.equal(pkg.peerDependencies.zod, undefined);
+  const lib = new URL('../../lib/', import.meta.url);
+  const hooks = registerHooks({ resolve(specifier, context, next) {
+    if (context.parentURL?.startsWith(lib.href) && (specifier === 'zod' || specifier.startsWith('zod/'))) {
+      throw new Error('Plugin resolved the profile copy of Zod');
+    }
+    return next(specifier, context);
+  } });
+  try {
+    const product = await import(new URL('index.js?private-zod', lib));
+    assert.equal(product.inputSchema('search').type, 'object');
+    for (const entry of ['prewarm.js', 'typert.host.js', 'typert.remote-client.js']) {
+      await import(new URL(entry + '?private-zod', lib));
+    }
+  } finally { hooks.deregister(); }
+});
+
 test('rc.4 dependency baseline and isolated data roots', async () => {
   const lock = JSON.parse(await readFile(join(root, 'package-lock.json'), 'utf8'));
   for (const [path, dependency] of Object.entries(lock.packages)) {

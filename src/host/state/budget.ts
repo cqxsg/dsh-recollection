@@ -1,7 +1,7 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
 import { defineDomain, domainTable, type KvTable } from '@deepseek-ai/dsh-storage-domain';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
-import { z } from 'zod';
+import { z } from 'dsh-recollection-zod';
 import { missingPriorBudget, resolveCallIdentity, nativeInvalidFeedback, type CallIdentity, type InteractionIdentity } from '../runtime/identity.js';
 import { interactionKey } from './ledger.js';
 import { RecallError, type BudgetSummary } from '../protocol.js';

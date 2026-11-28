@@ -99,11 +99,10 @@ test('DSH compatibility bounds admit newer releases and reject excluded versions
   const pkg = JSON.parse(await readFile(join(project, 'package.json')));
   const accepted = [
     '0.2.1-rc.1', '0.2.1-rc.3', '0.2.1-rc.4', '0.2.1-rc.5', '0.2.1-rc.6', '0.2.1',
-    '0.2.2-alpha.3', '0.2.2-beta.1', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2', '0.2.3', '0.2.99',
+    '0.2.2-alpha.3', '0.2.2-beta.1', '0.2.2-rc.1', '0.2.2-rc.2', '0.2.2-rc.3', '0.2.2-rc.4', '0.2.2', '0.2.3', '0.2.99', '0.3.0', '1.0.0',
   ];
   const rejected = [
     '0.2.0', '0.2.1-beta.1', '0.2.1-rc.0', '0.2.2-0', '0.2.2-alpha.1', '0.2.2-alpha.2', '0.2.2-alpha.2.1',
-    '0.3.0-0', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0', '1.0.0',
   ];
   const manifests = [pkg, { ...pkg, engines: { node: pkg.engines.node } }];
   for (const [expected, versions] of [[true, accepted], [false, rejected]]) {
@@ -117,7 +116,7 @@ test('DSH compatibility bounds admit newer releases and reject excluded versions
     }
   }
   // DSH opts into future prereleases; ordinary semver matching excludes new patch tuples.
-  for (const version of ['0.2.3-alpha.1', '0.2.3-rc.1', '0.2.99-rc.1']) {
+  for (const version of ['0.2.3-alpha.1', '0.2.3-rc.1', '0.2.99-rc.1', '0.3.0-0', '0.3.0-alpha.1', '1.0.0-rc.1']) {
     assert.equal(satisfies(version, pkg.engines.dsh), false, version);
     assert.equal(satisfies(version, pkg.engines.dsh, { includePrerelease: true }), true, version);
     for (const manifest of manifests) assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, version);
@@ -126,9 +125,9 @@ test('DSH compatibility bounds admit newer releases and reject excluded versions
     if (isDshPeer(name)) assert.equal(range, pkg.engines.dsh, name);
   }
   for (const [name, versions, outside] of [
-    ['@deepseek-ai/cordis', ['4.0.5', '4.0.6-alpha.2', '4.1.0'], ['4.0.4', '4.0.6-alpha.3', '4.1.1']],
-    ['@deepseek-ai/schemastery', ['3.18.5', '3.18.6-alpha.2', '3.19.0'], ['3.18.4', '3.18.6-alpha.3', '3.19.1']],
-    ['zod', ['4.4.3', '4.6.6', '4.6.7'], ['4.4.2', '4.6.8']],
+    ['@deepseek-ai/cordis', ['4.0.5', '4.0.6-alpha.2', '4.0.6-alpha.3', '4.1.0', '4.1.1', '5.0.0'], ['4.0.4', '4.0.6-alpha.1']],
+    ['@deepseek-ai/schemastery', ['3.18.5', '3.18.6-alpha.2', '3.18.6-alpha.3', '3.19.0', '3.19.1', '4.0.0'], ['3.18.4', '3.18.6-alpha.1']],
+    ['react', ['18.3.1', '19.0.0'], ['18.3.0']],
   ]) {
     for (const version of versions) assert.ok(satisfies(version, pkg.peerDependencies[name]), `${name}@${version}`);
     for (const version of outside) assert.ok(!satisfies(version, pkg.peerDependencies[name]), `${name}@${version}`);
@@ -166,7 +165,7 @@ test('local compatibility manifest passes the native DSH gate without changing t
   const pkg = createCompatibilityManifest(source, '0.1.1-compat.1');
   assert.deepEqual(source, original);
   assert.deepEqual(pkg.devDependencies, source.devDependencies);
-  assert.equal(evaluatePluginCompatibility(source, {}, '0.3.0-alpha.1').exempted, false);
+  assert.equal(evaluatePluginCompatibility(source, {}, '0.2.2-alpha.2').exempted, false);
   for (const version of ['0.0.1', '0.2.1-rc.4', '0.2.2-rc.3', '0.3.0-alpha.1', '1.0.0']) {
     assert.equal(evaluatePluginCompatibility(pkg, {}, version), undefined, version);
     // Also check the peer fallback, so engines.dsh cannot hide a remaining DSH peer pin.

@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from 'dsh-recollection-zod';
 import { HarnessError } from '@deepseek-ai/dsh-llm';
 import type { JsonSchemaNode } from '@deepseek-ai/dsh-tools';
 import { SEARCH_PARAMETERS, READ_PARAMETERS } from './tool-descriptions.js';

@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { Service, type Context } from '@deepseek-ai/cordis';
 import { defineDomain, domainTable, type KvTable } from '@deepseek-ai/dsh-storage-domain';
-import { z } from 'zod';
+import { z } from 'dsh-recollection-zod';
 import { argumentsHash } from '../runtime/identity.js';
 import { retainedBytes } from '../runtime/memory.js';
 import { MappingWriteQueue } from './mapping-write-queue.js';

@@ -20,7 +20,7 @@ const pkg = compatibilityTest ? createCompatibilityManifest(sourcePackage, value
 const lock = JSON.parse(await readFile(join(root, 'package-lock.json'), 'utf8'));
 assert.equal(lock.name, sourcePackage.name);
 assert.equal(lock.version, sourcePackage.version);
-for (const key of ['name', 'version', 'license', 'engines', 'os', 'cpu', 'peerDependencies', 'devDependencies']) {
+for (const key of ['name', 'version', 'license', 'engines', 'os', 'cpu', 'dependencies', 'peerDependencies', 'devDependencies']) {
   assert.deepEqual(lock.packages[''][key], sourcePackage[key], `Lockfile differs: ${key}`);
 }
 assert.equal(pkg.name, 'dsh-recollection');
@@ -77,7 +77,7 @@ const manifest = {
   schemaVersion: 1, createdAt: new Date().toISOString(), name: pkg.name, version: pkg.version,
   purpose: compatibilityTest ? 'compatibility-test' : 'release-candidate',
   status: compatibilityTest ? 'Local compatibility test package; installation and runtime validation pending' : 'Packaged and inspected; installation acceptance pending',
-  package: { sourceVersion: sourcePackage.version, private: pkg.private === true, engines: pkg.engines, peerDependencies: pkg.peerDependencies },
+  package: { sourceVersion: sourcePackage.version, private: pkg.private === true, engines: pkg.engines, dependencies: pkg.dependencies, peerDependencies: pkg.peerDependencies },
   source: { commit: sourceCommit, harnessWorktreeDiff: '', files: sources },
   tools: { node: process.version, npm: run(process.execPath, [npm, '--version']).trim(), platform: process.platform, arch: process.arch,
     typescript: JSON.parse(await readFile(join(root, 'node_modules/typescript/package.json'))).version,

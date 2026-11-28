@@ -69,5 +69,11 @@ await writeFile(join(workspace, 'tsconfig.host.json'), JSON.stringify({
 }));
 const artifacts = new WorkspaceTypertGenerator(workspace).generate([manifest.name], ['host']);
 if (artifacts.length !== 1 || !artifacts[0].remote) throw new Error('Expected one generated Host and Remote contract.');
+// rc.4 emits Zod imports with a fixed package name in both public contracts.
+for (const output of [artifacts[0], artifacts[0].remote]) {
+  for (const field of ['js', 'dts']) {
+    output[field] = output[field].replaceAll("from 'zod'", "from 'dsh-recollection-zod'");
+  }
+}
 writePackageArtifacts(root, artifacts);
 console.log('Generated rc.4 Host and Client Remote contracts.');

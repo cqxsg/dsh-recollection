@@ -1,7 +1,7 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
 import { defineDomain, domainTable, type KvTable } from '@deepseek-ai/dsh-storage-domain';
 import type {} from '@deepseek-ai/dsh-fs';
-import { z } from 'zod';
+import { z } from 'dsh-recollection-zod';
 import { randomUUID } from 'node:crypto';
 import { argumentsHash } from '../runtime/identity.js';
 import type { RecallConfig } from '../runtime/config.js';

@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from 'dsh-recollection-zod';
 
 export const DEFAULT_CACHE_MIB = 512;
 export const MAX_TIMER_MS = 2_147_483_647;
