@@ -102,21 +102,21 @@ The evaluation dataset currently contains 30 test cases, each with 6 rubric item
 
 | Assessment result | Recall disabled | Recall enabled |
 |---|---:|---:|
-| Fully satisfied | 27.8% (50/180) | 83.9% (151/180) |
-| Partially satisfied | 30.0% (54/180) | 8.9% (16/180) |
-| Missing | 3.3% (6/180) | 0.0% (0/180) |
+| Fully satisfied | 27.2% (49/180) | 84.4% (152/180) |
+| Partially satisfied | 31.1% (56/180) | 8.3% (15/180) |
+| Missing | 2.8% (5/180) | 0.0% (0/180) |
 | Contradicts the history | 38.9% (70/180) | 7.2% (13/180) |
 
-With recall enabled, **93.3% of test cases used recall tools**. The mean number of calls per case was **5.2** for `recall_search` and **4.0** for `recall_read`.
+With recall enabled, **93.3% of test cases used recall tools**. The mean number of calls per case was **5.1** for `recall_search` and **4.2** for `recall_read`.
 
 ### Token consumption
 
 | Mean per case | Recall disabled | Recall enabled | Change |
 |---|---:|---:|---:|
-| Input tokens (cache hit) | 812,420.27 | 812,010.67 | −409.60 (−0.05%) |
-| Input tokens (cache miss) | 53,530.57 | 69,327.77 | +15,797.20 (+29.51%) |
-| Output tokens | 14,143.53 | 9,517.60 | −4,625.93 (−32.71%) |
-| Terminal calls | 13.77 | 2.07 | −11.70 (−84.99%) |
+| Input tokens (cache hit) | 757,149.87 | 817,600.00 | +60,450.13 (+7.98%) |
+| Input tokens (cache miss) | 54,754.63 | 70,874.60 | +16,119.97 (+29.44%) |
+| Output tokens | 13,767.33 | 9,721.73 | −4,045.60 (−29.39%) |
+| Terminal calls | 12.93 | 2.13 | −10.80 (−83.51%) |
 
 With recall enabled, the model retrieves relevant evidence from historical records, reducing the need to inspect code and rerun experiments. Terminal calls decrease substantially.
 
