@@ -28,9 +28,15 @@ export async function verifyProtocol(ctx) {
     assertSupportedJsonSchema(nativeSchema(recallResult));
     assert.deepEqual(validateJsonSchemaValue(nativeSchema(recallResult), value), []);
   });
-  await check('model-facing schemas retain descriptions across action flattening and preserve defaults', () => {
+  await check('model-facing schemas present action first and preserve field order, descriptions and defaults', () => {
+    const fieldOrder = {
+      search: ['action', 'mode', 'patterns', 'case_sensitive', 'roles', 'kinds', 'order', 'cursor'],
+      read: ['action', 'ref', 'scope', 'attachments', 'cursor', 'target'],
+    };
     for (const [tool, source] of [['search', searchInput], ['read', readInput]]) {
       const schema = inputSchema(tool);
+      assert.deepEqual(Object.keys(schema.properties), fieldOrder[tool]);
+      assert.deepEqual(schema.required, ['action']);
       for (const [name, property] of Object.entries(schema.properties)) {
         assert.ok(typeof property.description === 'string' && property.description.length > 0, `${tool}.${name} has a description`);
       }

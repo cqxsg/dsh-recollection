@@ -114,12 +114,13 @@ export function nativeSchema(schema: z.ZodType): JsonSchemaNode {
 /** Describe an object root to Native; action-specific exclusion is enforced by parseRequest. */
 export function inputSchema(tool: 'search' | 'read'): JsonSchemaNode {
   const alternatives = tool === 'search' ? [search, searchNext] : readInput.options;
-  const properties: Record<string, JsonSchemaNode> = {};
+  const properties: Record<string, JsonSchemaNode> = {
+    action: { type: 'string', enum: tool === 'search' ? ['search', 'next'] : ['read', 'next'], description: (tool === 'search' ? SEARCH_PARAMETERS : READ_PARAMETERS).action },
+  };
   for (const alternative of alternatives) {
     const node = nativeSchema(alternative) as { properties: Record<string, JsonSchemaNode> };
     for (const [key, value] of Object.entries(node.properties)) if (key !== 'action' && key !== 'target') properties[key] = value;
   }
-  properties.action = { type: 'string', enum: tool === 'search' ? ['search', 'next'] : ['read', 'next'], description: (tool === 'search' ? SEARCH_PARAMETERS : READ_PARAMETERS).action };
   if (tool === 'read') properties.target = { type: 'string', enum: ['text', 'attachments', 'both'], default: 'text', description: READ_PARAMETERS.target };
   return { type: 'object', additionalProperties: false, properties, required: ['action'] };
 }
