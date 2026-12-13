@@ -1,5 +1,8 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
 import type { Session, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session';
+import { defineDomain, domainTable, type KvTable } from '@deepseek-ai/dsh-storage-domain';
+import { z } from 'dsh-recollection-zod';
+import { userHistoryContent } from '../history/user-content.js';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { blockAttachments, type AttachmentSource } from './attachments.js';
 import { fullyQualifiedWindowsPath, historicalPathAvailable } from './historical-path.js';
@@ -18,11 +21,11 @@ function sourceBinding(header: SessionHeader, seq: number, time: number, message
     fingerprint: argumentsHash([header, seq, time, messageId, sourceKind, source.block, source.selector, content]),
     referenceText: source.original!, path: source.path!, ...(cwd ? { cwd } : {}), recordedAt: time };
 }
-export function nativeHashSources(header: SessionHeader, event: SessionEvent, events: readonly SessionEvent[] = [], inherited = 0): HashSource[] {
+export function nativeHashSources(header: SessionHeader, event: SessionEvent, events: readonly SessionEvent[] = [], inherited = 0, confirmed?: ReadonlySet<string>): HashSource[] {
   if (event.surfaceOp !== 'append') return [];
   if (event.type === 'user/message' && event.data.source.kind === 'user') {
     return event.data.content.flatMap((block, index) => blockAttachments(block, index, 'user', 'message')
-      .filter(a => a.type === 'path').map(a => sourceBinding(header, event.seq, event.time, event.data.id, event.data.source.kind, block, a, historicalDirectory(header, events, event.seq, inherited))));
+      .filter(a => a.type === 'path' && (!confirmed || confirmed.has(a.path!))).map(a => sourceBinding(header, event.seq, event.time, event.data.id, event.data.source.kind, block, a, historicalDirectory(header, events, event.seq, inherited))));
   }
   if (event.type === 'assistant/message') {
     return event.data.message.content.flatMap((block, index) => blockAttachments(block, index, 'assistant', 'tool_call')
@@ -37,11 +40,20 @@ export function recordHashSource(header: SessionHeader, record: CanonicalRecord,
   return sourceBinding(header, record.origin.seq, record.origin.time, record.origin.messageId, record.origin.sourceKind,
     block, source, block.type === 'tool-call' && event ? toolDirectory(header, events, event, block.id, inherited) : historicalDirectory(header, events, record.origin.seq, inherited));
 }
+// One row per candidate-bearing user text block. An empty array is a durable
+// negative decision. The key also binds command arguments and original offsets.
+const mentionSpec = defineDomain({ name: 'dsh_recall_mentions', version: 1, layout: 'single',
+  tables: { confirmed: domainTable<string, string[]>(z.array(z.string())) } });
+const mentionKey = (sessionId: string, seq: number, time: number, messageId: string, index: number, text: string) =>
+  argumentsHash([sessionId, seq, time, messageId, index, text]);
+
 declare module '@deepseek-ai/cordis' { interface Context { recallAttachments: RecallAttachmentService; } }
 
 /** Listens only to new post-commit native events. Cold reads never create baselines. */
 export class RecallAttachmentService extends Service {
-  static inject = ['recallHashes', 'recallPreparation', 'recallHistory', 'sessions', 'fs'];
+  static inject = ['storageDomain', 'recallPreparation', 'recallHistory', 'sessions', 'fs'];
+  private confirmed!: KvTable<string, string[]>;
+  private readonly checking = new Set<string>();
   private readonly seen = new WeakMap<Session, number>();
   private readonly pending = new Set<Promise<unknown>>();
   private readonly jobs = new Map<string, () => void>();
@@ -52,8 +64,19 @@ export class RecallAttachmentService extends Service {
     this.errors.delete(key); this.errors.set(key, String((error as { code?: string })?.code ?? fallback).slice(0, 256));
     if (this.errors.size > 128) { this.errors.delete(this.errors.keys().next().value!); this.droppedErrors++; }
   }
-  constructor(ctx: Context) {
-    super(ctx, 'recallAttachments');
+  constructor(ctx: Context) { super(ctx, 'recallAttachments'); }
+  async [Service.init]() {
+    const ctx = this.ctx;
+    const domain = await ctx.storageDomain.open(mentionSpec);
+    this.confirmed = domain.table('confirmed');
+    ctx.effect(() => async () => {
+      this.lifetime.abort(new RecallError('recall_unloaded', 'Attachment admission unloaded.'));
+      for (const cancel of this.jobs.values()) cancel();
+      this.jobs.clear();
+      await Promise.allSettled(this.pending);
+      this.errors.clear();
+      await domain.close();
+    });
     for (const session of ctx.sessions.list()) this.seen.set(session, session.seq - 1);
     ctx.on('session/created', session => this.seen.set(session, Math.max(this.seen.get(session) ?? -1, session.seq - 1)));
     ctx.on('session/event', (session, event) => {
@@ -61,39 +84,80 @@ export class RecallAttachmentService extends Service {
       if (event.seq <= previous || event.seq < session.inheritedEventCount || this.lifetime.signal.aborted) return;
       this.seen.set(session, event.seq);
       if (!['user/message', 'assistant/message', 'tool/result'].includes(event.type)) return;
-      const events = session.snapshotEvents();
-      const sources = event.type === 'tool/result'
-        ? resultDeclarations(events, event).filter(e => e.seq >= session.inheritedEventCount).flatMap(e => nativeHashSources(session.header, e, events, session.inheritedEventCount).filter(s => {
+      const user = event.type === 'user/message' && event.surfaceOp === 'append' && event.data.source.kind === 'user';
+      const checks = user ? userHistoryContent(event.data).content.flatMap((block, index) => {
+        if (block.type !== 'text') return [];
+        const paths = blockAttachments(block, index, 'user', 'message');
+        if (!paths.length) return [];
+        const key = mentionKey(session.id, event.seq, event.time, event.data.id, index, block.text);
+        this.checking.add(key);
+        return [{ key, paths }];
+      }) : [];
+      if (event.type === 'user/message' && !checks.length) return;
+      const hashes = ctx.get('recallHashes');
+      if (!hashes && !checks.length) return;
+      const events = session.snapshotEvents(), inherited = session.inheritedEventCount;
+      const tools = !hashes || user ? [] : event.type === 'tool/result'
+        ? resultDeclarations(events, event).filter(e => e.seq >= inherited).flatMap(e => nativeHashSources(session.header, e, events, inherited).filter(s => {
           const block = e.data.message.content[s.block];
           return !fullyQualifiedWindowsPath(s.path) && block?.type === 'tool-call' && block.id === event.data.message.toolCallId;
         }))
-        : nativeHashSources(session.header, event, events, session.inheritedEventCount).filter(s => event.type !== 'assistant/message' || fullyQualifiedWindowsPath(s.path));
-      if (!sources.length) return;
+        : nativeHashSources(session.header, event, events, inherited).filter(s => fullyQualifiedWindowsPath(s.path));
+      if (!checks.length && !tools.length) return;
+      const signal = this.lifetime.signal;
       const work = Promise.resolve().then(async () => {
-        this.lifetime.signal.throwIfAborted();
+        signal.throwIfAborted();
+        const paths = new Set(checks.flatMap(c => c.paths.map(p => p.path!)));
+        const accepted = checks.length
+          ? await this.checkPaths(paths, historicalDirectory(session.header, events, event.seq, inherited), signal)
+          : undefined;
         if (!await ctx.sessions.flush(session)) throw new RecallError('hash_source_not_saved', 'Reference event could not be durably recorded.');
+        for (const { key, paths } of checks) {
+          signal.throwIfAborted();
+          await this.confirmed.put(key, paths.filter(p => accepted?.has(p.path!)).map(p => p.selector));
+          this.checking.delete(key);
+        }
+        if (!hashes) return;
+        const sources = user ? nativeHashSources(session.header, event, events, inherited, accepted) : tools;
         for (const source of sources) {
-          this.lifetime.signal.throwIfAborted();
-          const key = await ctx.recallHashes.register(source); this.schedule(key);
+          signal.throwIfAborted();
+          try { this.schedule(hashes, await hashes.register(source)); }
+          catch (error) { signal.throwIfAborted(); this.failure(hashKey(source), error, 'hash_registration_failed'); }
         }
       }).catch(error => {
-        if (!this.lifetime.signal.aborted) for (const source of sources) this.failure(hashKey(source), error, 'hash_registration_failed');
-      });
+        if (!signal.aborted) this.failure(argumentsHash([session.id, event.seq]), error, 'attachment_registration_failed');
+      }).finally(() => { for (const { key } of checks) this.checking.delete(key); });
       this.pending.add(work); void work.finally(() => this.pending.delete(work));
     });
-    ctx.effect(() => async () => {
-      this.lifetime.abort(new RecallError('recall_unloaded', 'Attachment admission unloaded.'));
-      for (const cancel of this.jobs.values()) cancel(); this.jobs.clear();
-      await Promise.allSettled(this.pending);
-      this.errors.clear();
+    ctx.inject(['recallHashes'], scope => {
+      for (const row of scope.recallHashes.records()) if (row.state === 'pending' || row.state === 'sampling') this.schedule(scope.recallHashes, hashKey(row.source));
     });
-    for (const row of ctx.recallHashes.records()) if (row.state === 'pending' || row.state === 'sampling') this.schedule(hashKey(row.source));
+  }
+  // Probe each distinct spelling once per input. This runs independently of
+  // baseline sampling and never opens a file or borrows the live working directory.
+  private async checkPaths(paths: ReadonlySet<string>, cwd: string | undefined, signal: AbortSignal) {
+    const accepted = new Set<string>();
+    for (const path of paths) {
+      signal.throwIfAborted();
+      if (!historicalPathAvailable(path, cwd)) continue;
+      try {
+        const target = await this.ctx.fs.resolve(path, { ...(cwd ? { cwd } : {}), signal });
+        if ((await this.ctx.fs.stat(target, signal))?.type === 'file') accepted.add(path);
+      } catch { signal.throwIfAborted(); } // Unconfirmed candidates stay plain text.
+    }
+    return accepted;
+  }
+  confirmedMentions(record: CanonicalRecord, index: number, text: string): ReadonlySet<string> | undefined {
+    const o = record.origin;
+    const key = mentionKey(o.sessionId, o.seq, o.time, o.messageId, index, text);
+    const selectors = this.checking.has(key) ? [] : this.confirmed.get(key);
+    return selectors === undefined ? undefined : new Set(selectors);
   }
   async idleAdmissions(): Promise<void> { await Promise.allSettled(this.pending); }
   status() { return { queued: [...this.jobs.keys()], errors: Object.fromEntries(this.errors), droppedErrors: this.droppedErrors }; }
-  private schedule(key: string): void {
+  private schedule(hashes: Context['recallHashes'], key: string): void {
     if (this.jobs.has(key) || this.lifetime.signal.aborted) return;
-    const row = this.ctx.recallHashes.get(key);
+    const row = hashes.get(key);
     if (!row || row.state === 'saved' || row.state === 'failed') return;
     let verified = false;
     const cancel = this.ctx.recallPreparation.scheduleHash(key, row.source.sessionId as SessionId, async schedulerSignal => {
@@ -102,7 +166,7 @@ export class RecallAttachmentService extends Service {
         try {
           const matches = await this.ctx.recallHistory.withSnapshot(row.source.sessionId as SessionId, (snapshot, scope) => {
             scope.throwIfAborted(); const event = snapshot.events[row.source.seq];
-            return event && event.seq >= snapshot.inheritedEventCount && nativeHashSources(snapshot.header, event, snapshot.events, snapshot.inheritedEventCount).some(source => argumentsHash(source) === argumentsHash(row.source));
+            return event && event.seq >= snapshot.inheritedEventCount && nativeHashSources(snapshot.header, event, snapshot.events, snapshot.inheritedEventCount, new Set([row.source.path])).some(source => argumentsHash(source) === argumentsHash(row.source));
           }, signal, { waitForQuiescence: true });
           if (!matches || !historicalPathAvailable(row.source.path, row.source.cwd)) throw new RecallError('hash_source_changed', 'Registered native reference no longer has a verifiable historical target.');
           if (row.resolvedPath) {
@@ -112,10 +176,10 @@ export class RecallAttachmentService extends Service {
           verified = true;
         } catch (error) {
           signal.throwIfAborted();
-          await this.ctx.recallHashes.fail(key, 'source_unverifiable'); this.jobs.delete(key); return true;
+          await hashes.fail(key, 'source_unverifiable'); this.jobs.delete(key); return true;
         }
       }
-      const pending = this.ctx.recallHashes.step(key, signal); this.pending.add(pending);
+      const pending = hashes.step(key, signal); this.pending.add(pending);
       let result;
       try { result = await pending; } finally { this.pending.delete(pending); }
       const done = result.state === 'saved' || result.state === 'failed';

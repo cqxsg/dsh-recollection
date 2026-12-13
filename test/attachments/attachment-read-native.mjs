@@ -29,7 +29,7 @@ export async function verifyAttachmentRead(ctx) {
     for (const seq of f.session.surface.nodes) { if (f.session.snapshotEvents()[seq].type === 'system/message') groups.push([]); else groups.at(-1).push(seq); }
     for (const group of groups) if (group.length) r.summary(group);
     await f.flush(); if (sample) await ctx.recallAttachments.idleAdmissions();
-    if (sample && content.some(b => b.type === 'text' && b.text.includes('@'))) await until(() => ctx.recallHashes.records().filter(row => row.source.sessionId === id).every(row => ['saved', 'failed'].includes(row.state)) && ctx.recallHashes.records().some(row => row.source.sessionId === id));
+    if (sample && content.some(b => b.type === 'text' && b.text.includes('@'))) await until(() => ctx.recallHashes.records().filter(row => row.source.sessionId === id).every(row => ['saved', 'failed'].includes(row.state)));
     await f.close(); if (!sample) await ctx.plugin(RecallAttachmentService);
     const handle = await ctx.agents.resume({ resumeSessionId: id, agentOptions: h.model.options }); h.agents.push(handle); return handle.agent;
   };
@@ -101,14 +101,56 @@ export async function verifyAttachmentRead(ctx) {
       finally { ctx.fs.processPathFromHostPath = mapping; }
       assert.equal(ctx.recallHashes.records().some(r => r.source.sessionId === agent.id), false);
     });
-    await check('failed historical sampling stays unverified after the file appears; inherited relative paths do not use the child cwd', async () => {
-      const agent = await seed('attachment-failed-baseline', [text('needle @not-yet-created.txt')], true);
-      const baseline = ctx.recallHashes.records().find(r => r.source.sessionId === agent.id); assert.equal(baseline.state, 'failed');
-      await writeFile('not-yet-created.txt', 'newly created');
+    await check('new empty decisions survive restart, coexist with legacy refs and cannot be bypassed by selecting a path', async () => {
+      const stat = ctx.fs.stat, calls = [];
+      ctx.fs.stat = async function(target, ...args) { calls.push(this.processPath(target)); return stat.call(this, target, ...args); };
+      let agent;
+      try {
+        agent = await seed('attachment-filter', [text('needle @not-yet-created.txt @.\n' + '@@ -1,2 +1,2 @@\n'.repeat(25))], true);
+      } finally { ctx.fs.stat = stat; }
+      assert.equal(calls.filter(p => p === join(process.cwd(), '@')).length, 1);
+      assert.equal(ctx.recallHashes.records().some(r => r.source.sessionId === agent.id), false);
+      await writeFile('not-yet-created.txt', 'created after the message');
+      await [...ctx.registry.get(RecallAttachmentService).fibers].find(f => f.state === 2).dispose();
+      const old = rangeFixture(agent.session);
+      await h.drive(agent, [], human('needle @legacy-missing.txt'), false);
+      const legacy = agent.session.snapshotEvents().findLast(e => e.type === 'user/message' && e.data.source.kind === 'user');
+      old.summary([legacy.seq]); await ctx.sessions.flush(agent.session);
+      await ctx.plugin(RecallAttachmentService);
+      const found = await h.search(agent);
+      assert.equal(found.value?.status, 'ok', JSON.stringify(found.data));
+      const items = found.value.items, item = items.find(i => i.content.includes('@@'));
+      assert.deepEqual(item.attachments, []); assert.equal(items.find(i => i.source.seq === legacy.seq).attachments.length, 1);
+      const page = (await h.read(agent, item.ref)).value;
+      assert.deepEqual(page.items[0].attachments, []); assert.match(page.items[0].content, /@@/);
+      const invalid = await drive(agent, request(item, 'attachments', [item.ref + ':p0:7']));
+      assert.equal(invalid.value.code, 'invalid_attachment');
+    });
+    await check('a failed hash sample does not revoke an input-confirmed reference', async () => {
+      await writeFile('failed-sample.txt', 'file at input');
+      const original = ctx.fs.readByteRange;
+      ctx.fs.readByteRange = async function(target, ...rest) {
+        if (this.processPath(target) === join(process.cwd(), 'failed-sample.txt')) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+        return original.call(this, target, ...rest);
+      };
+      let agent;
+      try { agent = await seed('attachment-failed-baseline', [text('needle @failed-sample.txt')], true); }
+      finally { ctx.fs.readByteRange = original; }
+      const baseline = ctx.recallHashes.records().find(r => r.source.sessionId === agent.id);
+      assert.equal(baseline.state, 'failed');
       const item = (await h.search(agent)).value.items[0], result = (await drive(agent, request(item))).value;
-      assert.equal(result.attachmentResults[0].state, 'accessible'); assert.equal(result.attachmentResults[0].version.state, 'unverified');
+      assert.equal(result.attachmentResults[0].state, 'accessible');
+      assert.equal(result.attachmentResults[0].version.state, 'unverified');
       assert.equal(result.attachmentResults[0].version.reason, baseline.reason);
       assert.deepEqual(ctx.recallHashes.records().find(r => r.source.sessionId === agent.id), baseline);
+    });
+    await check('confirmed paths survive deletion and inherited relative paths never use the child cwd', async () => {
+      await writeFile('before-delete.txt', 'original');
+      const agent = await seed('attachment-inherited-parent', [text('needle @before-delete.txt @@ @absent.txt')], true);
+      await unlink('before-delete.txt');
+      const item = (await h.search(agent)).value.items[0];
+      assert.deepEqual(item.attachments.map(a => a.metadata.path), ['before-delete.txt']);
+      assert.equal((await drive(agent, request(item))).value.attachmentResults[0].state, 'missing');
       const fixture = await createHistoryFixture(ctx, 'attachment-inherited', [], agent.session); await fixture.flush(); await fixture.close();
       const handle = await ctx.agents.resume({ resumeSessionId: 'attachment-inherited', agentOptions: h.model.options }); h.agents.push(handle);
       const inherited = (await h.search(handle.agent)).value.items.find(i => i.attachments.length);

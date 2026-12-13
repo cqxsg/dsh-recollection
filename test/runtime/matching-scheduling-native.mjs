@@ -4,6 +4,49 @@ import { deferred, replace } from '../../support/fixtures/control.mjs';
 import { human } from '../../support/fixtures/scripted-model.mjs';
 
 export async function verifyMatchingScheduling(ctx, h, check) {
+  await check('a real search finishes before an unrelated unresponsive preheat returns', async () => {
+    const { agent: a } = await h.seed('recall-stuck-preheat'), { agent: b } = await h.seed('recall-actual-demand');
+    const observe = ctx.sessionQuery.observeSession.bind(ctx.sessionQuery), entered = deferred(), release = deferred();
+    let blocked = false, cancelled = false;
+    const restore = replace(ctx.sessionQuery, 'observeSession', async (id, options) => {
+      if (id === a.id && !blocked) {
+        blocked = true; entered.resolve();
+        options.signal.addEventListener('abort', () => { cancelled = true; }, { once: true });
+        await release.promise;
+      }
+      return observe(id, options);
+    });
+    try {
+      ctx.recallPreparation.warm(a.id, true); await entered.promise;
+      const { value } = await h.search(b);
+      assert.equal(cancelled, true); assert.equal(value?.status, 'ok'); assert.equal(value.totalHits, 1);
+    } finally { release.resolve(); restore(); }
+    await ctx.recallPreparation.wait(a.id);
+  });
+  await check('a search that loses focus during validation can still prepare its own history', async () => {
+    const { agent } = await h.seed('recall-blur-during-validation');
+    const signal = new AbortController().signal, pageId = 'matching-blur-page';
+    const registration = ctx.recallHost.openPage({ protocolVersion: 1, pageId, registrationSequence: 1, sessionId: agent.id }, signal);
+    const report = (sequence, focused, closed = false) => ctx.recallHost.reportView({
+      protocolVersion: 1, pageId, ...registration, sequence, activationSequence: 1,
+      view: { sessionId: agent.id, selection: 'selected', conversationVisible: true, visible: true, focused, closed },
+    }, signal);
+    const matcher = ctx.recallTools.search.matcher, validate = matcher.validate.bind(matcher);
+    const restore = replace(matcher, 'validate', (terms, timeline) => {
+      assert.equal(timeline.operation.priority(), 0);
+      assert.ok(report(2, false).accepted);
+      return validate(terms, timeline);
+    });
+    try {
+      assert.ok(report(1, true).accepted);
+      await ctx.recallPreparation.wait(agent.id);
+      const { value } = await h.search(agent);
+      assert.equal(value.status, 'ok', value.code);
+      assert.equal(value.totalHits, 1);
+      assert.equal(value.budget.actual_calls, 1);
+      assert.equal(ctx.recallPreparation.status(agent.id).waiters, 0);
+    } finally { restore(); report(3, false, true); }
+  });
   await check('four native search calls share two workers and newer activation takes the next complete unit with original accounting', async () => {
     const matcher = ctx.recallTools.search.matcher, timelines = [0, 1].map(() => new CallTimeline(loadRecallConfig(), new AbortController().signal));
     try { await Promise.all(timelines.map(t => matcher.validate({ patterns: ['warm'], mode: 'literal', case_sensitive: true }, t))); }

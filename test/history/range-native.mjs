@@ -147,7 +147,7 @@ export async function verifyRange(ctx) {
     evidence.samples.exclusions = range;
   });
 
-  await check('call provenance uses turn/step and explicit sources; missing, conflicting and ambiguous calls fail closed', () => {
+  await check('call provenance uses turn/step and explicit sources; only locally unverifiable events are skipped', () => {
     const session = detached(), f = rangeFixture(session);
     const recall = f.callBlock('reused-provider-id', 'recall_read');
     const a = f.assistant([recall], 1, 1);
@@ -159,11 +159,20 @@ export async function verifyRange(ctx) {
     f.summary([a.seq, r1.seq, b.seq, r2.seq]);
     assert.deepEqual(seqs(classify(session)), [b.seq, r2.seq]);
     const mutate = fn => { const cut = structuredClone(sessionCut(session)); fn(cut); return cut; };
-    const invalid = cut => assert.throws(() => classifyHistoryRange(cut, projections), { code: 'recall/range-source-unverified' });
-    invalid(mutate(cut => { cut.events[log.seq].data.name = 'recall_read'; }));
-    invalid(mutate(cut => { cut.events[r2.seq].data.message.toolCallId = 'missing'; cut.events[r2.seq].data.message.source.callId = 'missing'; }));
-    invalid(mutate(cut => { cut.events[r2.seq].sourceEventSeqs = [a.seq]; }));
-    invalid(mutate(cut => { cut.events[b.seq].data.message.content.push(ordinary); }));
+    const skipped = (cut, missing) => {
+      const range = classifyHistoryRange(cut, projections);
+      assert.deepEqual(range.skippedToolEvents, missing);
+      assert.deepEqual(seqs(range), [b.seq, r2.seq].filter(seq => !missing.includes(seq)));
+    };
+    skipped(mutate(cut => { cut.events[log.seq].data.name = 'recall_read'; }), [b.seq, r2.seq]);
+    skipped(mutate(cut => { cut.events[r2.seq].data.message.toolCallId = 'missing'; cut.events[r2.seq].data.message.source.callId = 'missing'; }), [r2.seq]);
+    skipped(mutate(cut => { cut.events[r2.seq].sourceEventSeqs = [a.seq]; }), [r2.seq]);
+    skipped(mutate(cut => { cut.events[b.seq].data.message.content.push(ordinary); }), [b.seq, r2.seq]);
+    const bad = detached(), g = rangeFixture(bad), first = g.user([text('original')]);
+    for (let i = 0; i < 3; i++) g.result(g.callBlock('unbound-' + i), first);
+    assert.equal(classify(bad).skippedToolEvents.length, 3);
+    g.result(g.callBlock('unbound-fourth'), first);
+    assert.throws(() => classify(bad), { code: 'recall/range-source-unverified' });
   });
 
   await check('fork range includes only inherited prefix and own removals, with no parent suffix lookup', () => {

@@ -55,6 +55,33 @@ export async function verifyRead(ctx) {
   const next = (agent, cursor, input = recovery()) => drive(agent, 'recall_read', { action: 'next', cursor }, input);
   const state = agent => ctx.recallBudget.state(currentInteraction(agent.session));
   try {
+    await check('unverified tool output is absent from hits and context, with a gap even on empty and continued pages', async () => {
+      const { agent, expected } = await seeded('isolated-bad-result', f => {
+        const before = f.user([text('kept-before ' + '中文'.repeat(260))]);
+        const call = f.callBlock('bad-citation');
+        f.assistant([call]); f.callLog(call);
+        // Valid lifecycle, but this result cites a user event instead of its own call.
+        const orphan = f.result(call, before, [text('untrusted-secret')]);
+        const after = Array.from({ length: 8 }, (_, i) => f.user([text('kept-after-' + i + ' 中文'.repeat(260))]));
+        return { orphan, seqs: [before, ...after].map(e => e.seq).reverse() };
+      });
+      const verify = page => {
+        assert.equal(page.status, 'ok', JSON.stringify(page)); assert.equal(page.sourceComplete, false);
+        assert.ok(page.gaps.includes('skipped_unverified_tool_events:1'));
+        assert.ok(page.items.every(i => i.source.seq !== expected.orphan.seq && !i.content.includes('untrusted-secret')));
+      };
+      const empty = await search(agent, ['untrusted-secret']);
+      verify(empty); assert.equal(empty.scanComplete, true); assert.equal(empty.totalHits, 0);
+      let page = await search(agent, ['kept-']);
+      assert.ok(page.nextCursor); const hits = [];
+      while (true) {
+        verify(page); hits.push(...page.items); if (!page.nextCursor) break;
+        page = await drive(agent, 'recall_search', { action: 'next', cursor: page.nextCursor });
+      }
+      assert.deepEqual(hits.map(i => i.source.seq), expected.seqs);
+      const context = await read(agent, hits.at(-1).ref, 'context');
+      verify(context); assert.ok(context.items[0].content.includes('kept-before'));
+    });
     await check('short records in one page share prefix verification and preserve native order', async () => {
       const { agent, expected } = await seeded('read-batch-proof', f => Array.from({ length: 15 }, (_, i) => f.user([text(`short-${i}!`)])));
       const ref = (await search(agent, ['short-7!'])).items[0].ref;
@@ -71,7 +98,7 @@ export async function verifyRead(ctx) {
           assert.deepEqual(page.items.map(i => i.content), rows.map(e => e.data.content[0].text));
         }
         console.log('Page prefix proofs (1, 5, 15 records):', proofs);
-        assert.ok(proofs[0] <= 5 && proofs[1] < 9 && proofs[2] < 19);
+        assert.deepEqual(proofs, [2, 2, 2]); // One immutable cut for the whole page and a fresh delivery check.
       } finally { restore(); }
       const load = readEngine.load.bind(readEngine), observe = ctx.recallHistory.withSnapshot.bind(ctx.recallHistory);
       let loadedPage = false;

@@ -3,7 +3,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname, basename, win32 } from 'node:path';
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy';
-import { RecallAttachmentService, hashKey } from '../../lib/index.js';
+import { RecallAttachmentService, hashKey, nativeHashSources } from '../../lib/index.js';
 import { human } from '../../support/fixtures/scripted-model.mjs';
 import { rangeFixture } from '../../support/fixtures/range.mjs';
 
@@ -102,8 +102,18 @@ export async function verifyWindowsPathRepairs(ctx, h) {
     assert.deepEqual(ctx.recallHashes.get(hashKey(legacyRoot.source)), legacyRoot);
     cases.push({ id: 'B01', scenario: 'Cold resumed agent resolves historical drive and rejects immutable old saved baseline', path: cold.path, version: cold.version });
 
-    await h.drive(agent, [], human(`needle cross-drive-reference @"${drivePath}"`), false);
+    const beforeCross = ctx.recallHashes.records().length;
+    await h.drive(agent, [], human(`needle new-cross-drive @"${drivePath}"`), false);
     await ctx.recallAttachments.idleAdmissions();
+    assert.equal(ctx.recallHashes.records().length, beforeCross);
+    await compact(ctx, agent);
+    assert.deepEqual((await h.search(agent, human('find new cross-drive reference'), ['new-cross-drive'])).value.items[0].attachments, []);
+    // Reproduce an older message and baseline without an input decision.
+    await [...ctx.registry.get(RecallAttachmentService).fibers].find(f => f.state === 2).dispose();
+    await h.drive(agent, [], human(`needle cross-drive-reference @"${drivePath}"`), false);
+    const events = agent.session.snapshotEvents(), event = events.findLast(e => e.type === 'user/message' && e.data.source.kind === 'user');
+    const [source] = nativeHashSources(agent.session.header, event, events, agent.session.inheritedEventCount);
+    await ctx.recallHashes.register(source); await ctx.plugin(RecallAttachmentService);
     const cross = rowFor(agent.id, drivePath);
     assert.equal(cross.source.cwd, initial); assert.equal(cross.state, 'failed'); assert.equal(cross.attempts, 0); assert.equal(cross.resolvedPath, undefined);
     await compact(ctx, agent);

@@ -65,8 +65,13 @@ export function blockAttachments(block: Readonly<ContentBlock>, index: number, r
   }
   return [];
 }
-export function recordAttachments(record: CanonicalRecord): AttachmentSource[] {
-  return record.blocks.flatMap(block => blockAttachments(block.content, block.index, record.role, record.kind, record.tool?.name));
+export function recordAttachments(record: CanonicalRecord, admission?: Context['recallAttachments']): AttachmentSource[] {
+  return record.blocks.flatMap(block => {
+    const sources = blockAttachments(block.content, block.index, record.role, record.kind, record.tool?.name);
+    if (!sources.length || record.role !== 'user' || block.content.type !== 'text') return sources;
+    const confirmed = admission?.confirmedMentions(record, block.index, block.content.text);
+    return confirmed ? sources.filter(source => confirmed.has(source.selector)) : sources;
+  });
 }
 export function attachmentMetadata(sourceRef: string, source: AttachmentSource): AttachmentItem {
   return { ref: `${sourceRef}:${source.selector}`, block: source.block, type: source.type, metadata: source.metadata, state: 'not_checked' };

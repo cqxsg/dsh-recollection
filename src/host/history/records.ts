@@ -2,10 +2,9 @@ import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import { HarnessError, type ContentBlock } from '@deepseek-ai/dsh-llm';
-import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
-import type { SessionMessageProjection } from '@deepseek-ai/dsh-session/surface';
+import type { SessionEvent, SessionMessageProjection } from '@deepseek-ai/dsh-session';
 import { isScopedSnapshot, type HistorySnapshot } from './history.js';
-import { inspectHistorySources, type HistoryRange, type OriginalSource, type RangeBlock, type RangeExitReason } from './range.js';
+import { inspectHistorySources, sourceGaps, type HistoryRange, type OriginalSource, type RangeBlock, type RangeExitReason } from './range.js';
 import { performanceDiagnostics, type PerformanceSpan } from '../runtime/performance.js';
 import { retainedBytes, type MemoryHolder } from '../runtime/memory.js';
 import { commandInputPath, userHistoryContent } from './user-content.js';
@@ -318,7 +317,7 @@ export function indexHistoryRecords(snapshot: HistorySnapshot, projections: read
     ...descriptorMetadata(d), blockIndexes: d.blocks.map(b => b.index),
     textChars: d.blocks.every(block => block.type === 'text') ? textSize(nativeContent(events[d.origin.seq]!), d.blocks) : null,
   }));
-  return freeze({ historyId, records, pairs: [...toolPairs(all, events, historyId, inspection.forwardedCalls).values()] });
+  return freeze({ historyId, records, gaps: sourceGaps(inspection.range), pairs: [...toolPairs(all, events, historyId, inspection.forwardedCalls).values()] });
 }
 
 const textSize = (content: readonly ContentBlock[], blocks: readonly RangeBlock[]) => blocks.reduce((size, block) => {

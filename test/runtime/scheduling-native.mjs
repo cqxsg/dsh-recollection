@@ -43,13 +43,17 @@ export async function verifyScheduling(ctx) {
     gates.push(gate); return gate;
   };
   const rawObserve = ctx.sessionQuery.observeSession.bind(ctx.sessionQuery);
-  let activeLeases = 0, acquiredHook;
+  const activeLeases = new Map();
+  let acquiredHook;
   const restore = replace(ctx.sessionQuery, 'observeSession', async (id, options) => {
     const start = performance.now();
     const lease = await rawObserve(id, options);
     if (!id.startsWith('schedule-')) return lease;
-    leases.push(lease); activeLeases++; evidence.leases++;
-    evidence.maxConcurrentLeases = Math.max(evidence.maxConcurrentLeases, activeLeases);
+    leases.push(lease); activeLeases.set(lease, options.signal); evidence.leases++;
+    // An ignored cancellation can leave a provider holding a late lease. Only
+    // one non-cancelled consumer may own the history queue at a time.
+    const live = [...activeLeases.values()].filter(s => !s?.aborted).length;
+    evidence.maxConcurrentLeases = Math.max(evidence.maxConcurrentLeases, live);
     trace.push({ id, at: performance.now(), acquisitionMs: performance.now() - start, source: lease.source });
     acquiredHook?.(id);
     const gate = gates.find(gate => gate.id === id && !gate.used);
@@ -58,7 +62,7 @@ export async function verifyScheduling(ctx) {
     return {
       source: lease.source, header: lease.header, cursor: lease.cursor, inheritedEventCount: lease.inheritedEventCount,
       get events() { return lease.events; }, ...(lease.revision === undefined ? {} : { revision: lease.revision }),
-      [Symbol.dispose]() { assert.equal(released, false); released = true; activeLeases--; lease[Symbol.dispose](); },
+      [Symbol.dispose]() { assert.equal(released, false); released = true; assert.ok(activeLeases.delete(lease)); lease[Symbol.dispose](); },
     };
   });
   const warm = item => ctx.recallPreparation.warm(item.session.id);
@@ -109,6 +113,54 @@ export async function verifyScheduling(ctx) {
       assert.deepEqual(sequence(start), ['wait-a', 'wait-c', 'wait-c', 'wait-a', 'wait-a', 'wait-b', 'wait-b']);
       assert.equal(status(a).records, 3);
       evidence.traces.waiting = sequence(start);
+    });
+
+    await check('current preheat yields a stalled acquisition to another session, preserving finished batches and disposing a late lease', async () => {
+      const a = await fixture('slow-foreground'), b = await fixture('real-waiter', 1), ui = page(a);
+      const entered = deferred(), late = deferred();
+      let count = 0, cancelled = false, disposed = 0;
+      const observe = ctx.sessionQuery.observeSession.bind(ctx.sessionQuery);
+      const undo = replace(ctx.sessionQuery, 'observeSession', async (id, options) => {
+        if (id !== a.session.id || ++count !== 2) return observe(id, options);
+        options.signal.addEventListener('abort', () => { cancelled = true; }, { once: true });
+        entered.resolve(); await late.promise; // Deliberately ignore cancellation.
+        const lease = await rawObserve(id, { projectionMode: 'none' });
+        return { [Symbol.dispose]() { disposed++; lease[Symbol.dispose](); } };
+      });
+      try {
+        ui.report(); await entered.promise;
+        const original = status(a); assert.equal(original.records, 1);
+        await wait(b, AbortSignal.timeout(3000));
+        assert.ok(cancelled); assert.equal(disposed, 0); assert.equal(count, 2);
+        assert.equal(status(a).queueOrder, original.queueOrder); assert.equal(status(a).records, 1);
+        assert.equal(status(a).error, null); late.resolve(); await ready(a);
+        assert.equal(disposed, 1); assert.equal(status(a).records, 3); assert.equal(status(a).batches, 3);
+        assert.equal(status(a).preparedCursor, original.targetCursor);
+      } finally { late.resolve(); undo(); ui.close(); }
+    });
+
+    await check('joining preheat reuses its observation, only the last waiter leaving permits preemption', async () => {
+      const a = await fixture('joined', 1), b = await fixture('competitor', 1);
+      const entered = deferred(), released = deferred(), one = new AbortController(), two = new AbortController();
+      let count = 0, aborted = false;
+      const observe = ctx.sessionQuery.observeSession.bind(ctx.sessionQuery);
+      const undo = replace(ctx.sessionQuery, 'observeSession', async (id, options) => {
+        if (id === a.session.id && ++count === 1) {
+          entered.resolve();
+          options.signal.addEventListener('abort', () => { aborted = true; released.resolve(); }, { once: true });
+          await released.promise; options.signal.throwIfAborted();
+        }
+        return observe(id, options);
+      });
+      try {
+        warm(a); await entered.promise;
+        const joined = [one, two].map(c => assert.rejects(wait(a, c.signal), { name: 'AbortError' }));
+        const competing = wait(b, AbortSignal.timeout(3000));
+        one.abort(); await joined[0]; await immediate();
+        assert.equal(aborted, false); assert.equal(status(a).waiters, 1);
+        two.abort(); await joined[1]; await competing;
+        assert.equal(aborted, true); await ready(a); assert.equal(count, 2);
+      } finally { released.resolve(); undo(); }
     });
 
     await check('accepted A to B to A activation preempts at boundaries and resumes the original fixed targets', async () => {
@@ -221,6 +273,20 @@ export async function verifyScheduling(ctx) {
       } finally { first.release.resolve(); second.release.resolve(); ui.close(); }
     });
 
+    await check('unload waits for preempted providers even after the real request has finished', async () => {
+      const a = await fixture('late-unload', 1), b = await fixture('complete-first', 1);
+      const blocked = hold(a.session.id);
+      try {
+        warm(a); await blocked.entered.promise;
+        await wait(b, AbortSignal.timeout(3000));
+        let done = false;
+        const restart = fiber.restart().then(() => { done = true; });
+        await immediate(); assert.equal(done, false);
+        blocked.release.resolve(); await restart;
+        assert.equal(ctx.recallPreparation.status(a.session.id), undefined);
+      } finally { blocked.release.resolve(); }
+    });
+
     await check('unload drains the running batch and invalidates both current and preempted work', async () => {
       const a = await fixture('unload-a'), b = await fixture('unload-b'), first = hold(a.session.id), second = hold(b.session.id);
       const service = ctx.recallPreparation, ui = page(b);
@@ -295,7 +361,7 @@ export async function verifyScheduling(ctx) {
       } finally { acquiredHook = undefined; clearInterval(timer); ui.close(); }
     });
 
-    await until(() => activeLeases === 0, 'all scheduling leases released');
+    await until(() => activeLeases.size === 0, 'all scheduling leases released');
     leases.forEach(lease => assert.throws(() => lease.retain(), /disposed/));
     assert.equal(evidence.maxConcurrentLeases, 1);
     const output = join(process.env.DSH_HOME, '..', 'scheduling-evidence.json');

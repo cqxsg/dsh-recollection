@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { SessionHeader } from '@deepseek-ai/dsh-session';
+import type { HistorySnapshot } from '../history/history.js';
 import type { CanonicalRecord } from '../history/records.js';
 import { accessAttachment, attachmentMetadata, type AttachmentSource } from './attachments.js';
 import { nativeHashSources, recordHashSource } from './attachment-service.js';
@@ -12,29 +12,28 @@ import type { RecallConfig } from '../runtime/config.js';
 import type { AttachmentResult } from '../protocol.js';
 
 /** User-facing offsets in a command refer to its argument. Durable file samples use the native message offset. */
-async function pathBinding(ctx: Context, header: SessionHeader, record: CanonicalRecord, source: AttachmentSource, signal: AbortSignal) {
-  return ctx.recallHistory.withSnapshot(header.id, snapshot => {
-    if (record.origin.contentPath !== commandInputPath) return recordHashSource(header, record, source, snapshot.events, snapshot.inheritedEventCount);
-    const event = snapshot.events[record.origin.seq], block = record.blocks[0]?.content;
-    if (event?.type !== 'user/message' || event.data.id !== record.origin.messageId || block?.type !== 'text'
-      || recallCommandInput(event.data.source) !== block.text || source.offset === undefined) return;
-    const raw = event.data.content[0];
-    if (raw?.type !== 'text') return;
-    const start = raw.text.indexOf(block.text);
-    if (start < 0 || start !== raw.text.lastIndexOf(block.text)) return;
-    const selector = `p0:${start + source.offset}`;
-    return nativeHashSources(header, event, snapshot.events, snapshot.inheritedEventCount).find(binding => binding.selector === selector && binding.path === source.path);
-  }, signal, { waitForQuiescence: true });
+function pathBinding(snapshot: HistorySnapshot, record: CanonicalRecord, source: AttachmentSource) {
+  const { header } = snapshot;
+  if (record.origin.contentPath !== commandInputPath) return recordHashSource(header, record, source, snapshot.events, snapshot.inheritedEventCount);
+  const event = snapshot.events[record.origin.seq], block = record.blocks[0]?.content;
+  if (event?.type !== 'user/message' || event.data.id !== record.origin.messageId || block?.type !== 'text'
+    || recallCommandInput(event.data.source) !== block.text || source.offset === undefined) return;
+  const raw = event.data.content[0];
+  if (raw?.type !== 'text') return;
+  const start = raw.text.indexOf(block.text);
+  if (start < 0 || start !== raw.text.lastIndexOf(block.text)) return;
+  const selector = `p0:${start + source.offset}`;
+  return nativeHashSources(header, event, snapshot.events, snapshot.inheritedEventCount, new Set([source.path!])).find(binding => binding.selector === selector && binding.path === source.path);
 }
 
 /** Source selection has already been authenticated by the read engine. */
-export async function readAttachment(ctx: Context, fileContext: Context, header: SessionHeader, record: CanonicalRecord, source: AttachmentSource, config: RecallConfig, signal: AbortSignal, sourceRef: string): Promise<AttachmentResult> {
+export async function readAttachment(ctx: Context, fileContext: Context, snapshot: HistorySnapshot, record: CanonicalRecord, source: AttachmentSource, config: RecallConfig, signal: AbortSignal, sourceRef: string): Promise<AttachmentResult> {
   let binding: HashSource | undefined;
   let row: HashRecord | undefined;
   let baselineUnavailable = false;
   if (source.type === 'path') {
     try {
-      binding = await pathBinding(ctx, header, record, source, signal);
+      binding = pathBinding(snapshot, record, source);
       const hashes = ctx.get('recallHashes');
       baselineUnavailable = !hashes;
       if (hashes) {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
 import { currentInteraction } from '../../lib/index.js';
 import { human, recovery } from '../../support/fixtures/scripted-model.mjs';
 import { deferred, replace } from '../../support/fixtures/control.mjs';
@@ -33,7 +34,9 @@ export async function verifyRecallMemory(ctx, h, check) {
     assert.equal(state(agent).queries.length, 1);
   });
   await check('read.files retains its canonical body after the read cache is cleared and releases it on session eviction', async () => {
-    const { agent } = await h.seed('memory-files', ['needle @memory-missing.txt']);
+    await writeFile('memory-reference.txt', 'retained file');
+    const { agent } = await h.seed('memory-files', ['needle @memory-reference.txt']);
+    await ctx.recallAttachments.idleAdmissions();
     const first = (await h.search(agent)).value, item = first.items[0]; assert.equal(item.attachments.length, 1);
     const [native] = await h.drive(agent, [{ name: 'recall_read', args: { action: 'read', ref: item.ref, target: 'attachments', attachments: [item.attachments[0].ref] } }]);
     assert.equal(native.value.status, 'ok');

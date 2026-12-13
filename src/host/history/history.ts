@@ -36,6 +36,9 @@ export function snapshotPrefix(snapshot: HistorySnapshot, cursor: number): Histo
 export interface HistoryScopeOptions {
   /** Native tool bodies must drain owned work before returning on cancellation. */
   readonly waitForQuiescence?: boolean;
+  /** Preparation may own a cancelled provider until unload, without occupying
+   * the shared history queue. Never detach a running snapshot consumer. */
+  readonly deferAbortedAcquisition?: (settled: Promise<void>) => void;
 }
 
 export class RecallHistoryError extends HarnessError {
@@ -135,7 +138,9 @@ export class RecallHistoryService extends Service {
       if (options.waitForQuiescence) {
         // Keep the original outcome; drain late completion/rejection after releasing
         // our lease. Cooperative tool timeouts may not abandon the source promise.
-        await Promise.allSettled([pending, consuming]);
+        if (signal.aborted && pending && !consuming && options.deferAbortedAcquisition) {
+          options.deferAbortedAcquisition(pending.then(() => {}, () => {}));
+        } else await Promise.allSettled([pending, consuming]);
       }
     }
   }

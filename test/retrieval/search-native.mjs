@@ -51,6 +51,25 @@ export async function verifySearch(ctx) {
   const next = cursor => ({ action: 'next', cursor });
   const state = agent => ctx.recallBudget.state(currentInteraction(agent.session));
   try {
+    await check('fresh searches use preparation proof, then verify the source again at delivery', async () => {
+      const { agent } = await seeded('search-proof', f => f.user([text('proof needle')]));
+      const observe = ctx.recallHistory.withSnapshot.bind(ctx.recallHistory);
+      let observations = 0, changed = false;
+      const undo = replace(ctx.recallHistory, 'withSnapshot', (id, action, ...rest) => observe(id, (snapshot, signal) => {
+        if (id === agent.id) observations++;
+        return action(id === agent.id && changed ? { ...snapshot, header: { ...snapshot.header, createdAt: snapshot.header.createdAt + 1 } } : snapshot, signal);
+      }, ...rest));
+      const match = engine.matcher.match.bind(engine.matcher);
+      try {
+        const result = await drive(agent, search(['proof']), human('find'));
+        assert.equal(result.totalHits, 1); assert.equal(observations, 2);
+        const restore = replace(engine.matcher, 'match', async (...args) => { const value = await match(...args); changed = true; return value; });
+        try {
+          const stale = await drive(agent, search(['needle']), human('changed'));
+          assert.equal(stale.code, 'stale_reference'); assert.deepEqual(stale.items, []);
+        } finally { restore(); }
+      } finally { undo(); }
+    });
     await check('complete fixed scan, exact total record hits and dynamic pages preserve native order without gaps or duplicates', async () => {
       const { agent, expected } = await seeded('search-pages', f => Array.from({ length: 9 }, (_, i) => f.user([text(`needle ${i} ` + '中文😀'.repeat(170))]).seq));
       let page = await drive(agent, search(['needle']), human('find'));
@@ -72,6 +91,19 @@ export async function verifySearch(ctx) {
       assert.equal(small.contentComplete, true); assert.equal(small.attachments[0].state, 'not_checked');
       const meta = await drive(agent, search(['notes.txt']), human('metadata search'));
       assert.equal(meta.totalHits, 1); assert.deepEqual(meta.items[0].matchedIn, ['metadata']);
+    });
+    await check('preview trimming keeps short matches that span a line break or sentence boundary', async () => {
+      const terms = ['首行\n次行', 'setup. Install'];
+      const bodies = terms.map(term => '前'.repeat(1800) + term + '后'.repeat(1800));
+      const { agent } = await seeded('search-preview-boundaries', f => bodies.forEach(body => f.user([text(body)])));
+      const page = await drive(agent, search(terms, { order: 'oldest' }), human('find phrases'));
+      assert.equal(page.totalHits, terms.length);
+      assert.equal(page.items.length, terms.length);
+      for (const [i, item] of page.items.entries()) {
+        assert.equal(item.content, bodies[i].slice(item.start, item.end));
+        assert.ok(item.content.includes(terms[i]));
+        assert.equal(item.undisplayedMatches, 0);
+      }
     });
     await check('OR, role/kind intersections, ascending order, empty result and duplicate direction do not create extra F', async () => {
       const { agent, expected } = await seeded('search-filters', f => {

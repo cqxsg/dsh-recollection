@@ -6,9 +6,45 @@ import { test } from 'node:test';
 import { registerHooks } from 'node:module';
 import { boot } from '@deepseek-ai/dsh-app-boot';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
+import { Session } from '@deepseek-ai/dsh-session';
+import { rangeFixture, sessionCut, text } from '../../support/fixtures/range.mjs';
 
 const root = projectRoot;
 const pkg = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'));
+
+async function loadSurfaceHost(layout) {
+  const entry = new URL(`../../lib/index.js?surface=${layout}`, import.meta.url).href;
+  const splitSession = new URL('../fixtures/session-without-fold.mjs', import.meta.url).href;
+  const hooks = registerHooks({ resolve(specifier, context, next) {
+    if (context.parentURL !== entry) return next(specifier, context);
+    assert.notEqual(specifier, '@deepseek-ai/dsh-session/surface', 'Host no longer exports the surface subpath');
+    if (specifier === '@deepseek-ai/dsh-session' && layout !== 'combined') return next(splitSession, context);
+    if (specifier === '@deepseek-ai/dsh-session-store') {
+      assert.notEqual(layout, 'combined', 'Do not resolve the store if the session package supplies foldSurface');
+      return next(layout === 'split' ? '@deepseek-ai/dsh-session' : splitSession, context);
+    }
+    return next(specifier, context);
+  } });
+  try { return await import(entry); } finally { hooks.deregister(); }
+}
+
+test('both host layouts recover the same compacted history without the surface subpath', async () => {
+  const session = Session.create('host-surface');
+  const fixture = rangeFixture(session);
+  const original = fixture.user([text('removed evidence')]);
+  fixture.summary([original.seq]);
+  fixture.user([text('current message')]);
+  const cut = sessionCut(session);
+  const combined = await loadSurfaceHost('combined');
+  const split = await loadSurfaceHost('split');
+  const range = combined.classifyHistoryRange(cut, []);
+  assert.deepEqual(range.sources.map(source => source.seq), [original.seq]);
+  assert.deepEqual(split.classifyHistoryRange(cut, []), range);
+});
+
+test('a host with no native foldSurface cannot activate recall', async () => {
+  await assert.rejects(loadSurfaceHost('missing'), /foldSurface/);
+});
 
 test('core import does not resolve the optional commands package', async () => {
   const url = new URL('../../lib/index.js?command-package-absent', import.meta.url).href;

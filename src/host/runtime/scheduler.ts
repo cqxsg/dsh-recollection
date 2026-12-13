@@ -2,9 +2,10 @@ import type { PageSnapshot } from '../state/pages.js';
 
 export type PreparationWorkKind = 'history' | 'hash' | 'operation';
 /** The combined order is shared by history, reference sampling and active calls. */
-export function preparationPriority(kind: PreparationWorkKind, current: boolean, waiting: boolean): 0 | 1 | 2 | 3 | 4 {
-  if (kind === 'hash') return current ? 1 : 3;
-  return current ? 0 : waiting ? 2 : 4;
+export function preparationPriority(kind: PreparationWorkKind, current: boolean, waiting: boolean): 0 | 1 | 2 | 3 | 4 | 5 {
+  if (kind === 'operation' || (kind === 'history' && waiting)) return current ? 0 : 1;
+  if (kind === 'history') return current ? 2 : 4;
+  return current ? 3 : 5;
 }
 export interface ScheduledPreparation {
   readonly sessionId: string;
@@ -47,12 +48,14 @@ export class PreparationScheduler<T extends ScheduledPreparation> {
     // Inactive/closed/expired declarations do not revoke an existing fixed task.
   }
 
-  priority(task: T): 0 | 1 | 2 | 3 | 4 {
+  priority(task: T): 0 | 1 | 2 | 3 | 4 | 5 {
     return preparationPriority(task.kind ?? 'history', this.current.has(task), task.waiters > 0);
   }
 
-  select(tasks: readonly T[], pages: readonly PageSnapshot[]): T | undefined {
-    this.update(tasks, pages);
+  select(all: readonly T[], pages: readonly PageSnapshot[], eligible?: (task: T) => boolean): T | undefined {
+    // A temporarily ineligible task still owns its activation until finish().
+    this.update(all, pages);
+    const tasks = eligible ? all.filter(eligible) : all;
     let next: T | undefined;
     for (const task of tasks) {
       if (!next || this.priority(task) < this.priority(next)

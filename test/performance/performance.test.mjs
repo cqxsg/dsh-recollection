@@ -5,7 +5,31 @@ import { join } from 'node:path';
 import { checkpointWriter, recoverTrial } from '../../support/checkpoint.mjs';
 import { runTrialProcess } from '../../support/process.mjs';
 import { isolatedEnvironment } from '../../support/isolation.mjs';
-import { performanceDiagnostics, startPerformanceCapture } from '../../lib/index.js';
+import { currentInteraction, performanceDiagnostics, resolveCallIdentity, startPerformanceCapture } from '../../lib/index.js';
+
+test('visibility skips historical arguments and admission checks only the requested native call', () => {
+  let reads = 0;
+  const history = [
+    { seq: 0, type: 'turn/start', data: { turn: 1 } },
+    { seq: 1, type: 'step/start', data: { step: 1 } },
+    { seq: 2, type: 'user/message', data: { id: 'question', source: { kind: 'user' } } },
+    { seq: 3, type: 'tool/call', data: { turn: 1, step: 1, callId: 'script', name: 'run_code', get arguments() { reads++; return '{}'; } } },
+    { seq: 4, type: 'tool/ptc-dispatch-start', data: { rootCallId: 'script', parentCallId: 'script', subCallId: 'child',
+      name: 'recall_search', get arguments() { reads++; return {}; } } },
+    { seq: 5, type: 'tool/ptc-dispatch', data: { rootCallId: 'script', parentCallId: 'script', subCallId: 'child', name: 'recall_search' } },
+    { seq: 6, type: 'tool/result', sourceEventSeqs: [3], data: { message: { toolCallId: 'script' } } },
+    { seq: 7, type: 'tool/call', data: { turn: 1, step: 2, callId: 'target', name: 'recall_search', arguments: '{"action":"search"}' } },
+  ];
+  const session = { id: 'session', inheritedEventCount: 0, snapshotEvents: () => history };
+  const exec = { agent: { session }, callId: 'target', rootCallId: 'target', name: 'recall_search', arguments: { action: 'search' } };
+  assert.equal(currentInteraction(session).interactionId, 'question');
+  assert.equal(reads, 0);
+  const resolved = resolveCallIdentity(exec);
+  assert.equal(resolved.call.eventSeq, 7);
+  assert.equal(resolved.hasSettledCalls, true);
+  assert.equal(reads, 0);
+  assert.throws(() => resolveCallIdentity({ ...exec, arguments: {} }), { code: 'RECALL_IDENTITY_UNVERIFIED' });
+});
 
 test('diagnostics are opt-in, bounded and keep aggregate failures after event overflow', () => {
   assert.equal(performanceDiagnostics(), undefined);

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { HarnessError } from '@deepseek-ai/dsh-llm';
-import type { Session } from '@deepseek-ai/dsh-session';
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import { indexExecutions } from './executions.js';
 
@@ -42,20 +42,20 @@ export function argumentsHash(value: unknown): string {
   return createHash('sha256').update(canonical(value)).digest('hex');
 }
 
+type DirectCall = SessionEvent<'tool/call'>;
+type CallStart = DirectCall | SessionEvent<'tool/ptc-dispatch-start'>;
+
 /**
  * Fold native admitted messages, not inbox notifications or UI selection.
  * Rebuildable on reload; no subscription gap and no durable copy of content.
  * Only this session's own suffix can establish a new interaction.
  */
-function foldIdentity(session: Session) {
+function foldInteractions(session: Session, events: readonly SessionEvent[],
+  onCall?: (event: CallStart, interaction: InteractionIdentity | undefined) => void) {
   let current: InteractionIdentity | undefined;
   let turn = 0, step = 0, firstStep = 0;
   let choseHuman = false;
   const messages = new Map<string, InteractionIdentity>();
-  const calls: { interaction: InteractionIdentity | undefined; call: CallIdentity }[] = [];
-  const events = session.snapshotEvents(session.inheritedEventCount);
-  const executions = indexExecutions(events);
-  const direct = new Map<number, typeof calls[number]>();
   for (const event of events) {
     if (event.type === 'turn/start') {
       turn = event.data.turn; step = 0; firstStep = 0; choseHuman = false;
@@ -78,31 +78,21 @@ function foldIdentity(session: Session) {
         identityError('Conflicting replayed input inside the current interaction');
       }
       messages.set(event.data.id, current);
-    } else if (event.type === 'tool/call') {
-      let args: unknown;
-      try { args = event.data.arguments ? JSON.parse(event.data.arguments) : {}; }
-      catch { args = event.data.arguments; }
-      const item: typeof calls[number] = { interaction: current, call: {
-        kind: 'direct', eventSeq: event.seq, turn: event.data.turn, step: event.data.step,
-        callId: event.data.callId, rootCallId: event.data.callId, name: event.data.name, argsHash: argumentsHash(args),
-      } };
-      calls.push(item); direct.set(event.seq, item);
-    } else if (event.type === 'tool/ptc-dispatch-start') {
-      const rootSeq = executions.rootByDispatch.get(event.seq);
-      const root = rootSeq === undefined ? undefined : direct.get(rootSeq);
-      calls.push({ interaction: root?.interaction, call: {
-        kind: 'ptc', eventSeq: event.seq, turn: root?.call.turn ?? turn, step: root?.call.step ?? step,
-        callId: event.data.subCallId, rootCallId: event.data.rootCallId,
-        name: event.data.name, argsHash: argumentsHash(event.data.arguments),
-      } });
-    }
+    } else if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') onCall?.(event, current);
   }
-  return { current, calls, ...executions };
+  return current;
 }
 
-/** Diagnostic inspection only; does not allocate a record or a budget. */
+/** Visibility and guards need only the admitted input, even in tool-heavy histories. */
 export function currentInteraction(session: Session): InteractionIdentity | undefined {
-  return foldIdentity(session).current;
+  return foldInteractions(session, session.snapshotEvents(session.inheritedEventCount));
+}
+
+function callArguments(event: CallStart): unknown {
+  if (event.type === 'tool/ptc-dispatch-start') return event.data.arguments;
+  const raw = event.data.arguments;
+  try { return raw ? JSON.parse(raw) : {}; }
+  catch { return raw; }
 }
 /** A generated value is not delivery: require an accepted native result/log with intact recall JSON. */
 export function successfulRecallContent(content: unknown): boolean {
@@ -146,20 +136,37 @@ export function resolveCallIdentity(exec: ToolExecution, toolNames: ReadonlySet<
   interaction: InteractionIdentity; call: CallIdentity; hasSettledCalls: boolean; settled: boolean;
 } {
   if (!exec.agent) return identityError('An executing agent is required');
-  const { calls, results } = foldIdentity(exec.agent.session);
-  const candidates = calls.filter(({ call }) => call.callId === exec.callId);
+  const session = exec.agent.session, events = session.snapshotEvents(session.inheritedEventCount);
+  const { rootByDispatch, results } = indexExecutions(events);
+  const roots = new Map<number, { event: DirectCall; interaction: InteractionIdentity | undefined }>();
+  const calls: { event: CallStart; root: DirectCall | undefined; interaction: InteractionIdentity | undefined }[] = [];
+  foldInteractions(session, events, (event, interaction) => {
+    if (event.type === 'tool/call') {
+      roots.set(event.seq, { event, interaction });
+      calls.push({ event, root: event, interaction });
+    } else {
+      const rootSeq = rootByDispatch.get(event.seq);
+      const root = rootSeq === undefined ? undefined : roots.get(rootSeq);
+      calls.push({ event, root: root?.event, interaction: root?.interaction });
+    }
+  });
+  // Count every matching ID, including ambiguous dispatches. Only the unique
+  // candidate needs its argument payload parsed and hashed.
+  const candidates = calls.filter(({ event }) => (event.type === 'tool/call' ? event.data.callId : event.data.subCallId) === exec.callId);
   if (candidates.length !== 1) return identityError(missingCall);
-  const found = candidates[0]!;
-  if (!found.interaction || found.call.name !== exec.name || found.call.rootCallId !== exec.rootCallId
-    || found.call.kind !== (exec.parent ? 'ptc' : 'direct') || found.call.argsHash !== argumentsHash(exec.arguments)) {
-    return identityError(mismatchedCall);
-  }
+  const { event, root, interaction } = candidates[0]!;
+  if (!interaction || !root || event.data.name !== exec.name || root.data.callId !== exec.rootCallId
+    || (event.type === 'tool/ptc-dispatch-start') !== !!exec.parent) return identityError(mismatchedCall);
+  const argsHash = argumentsHash(callArguments(event));
+  if (argsHash !== argumentsHash(exec.arguments)) return identityError(mismatchedCall);
+  const call: CallIdentity = { kind: event.type === 'tool/call' ? 'direct' : 'ptc', eventSeq: event.seq,
+    turn: root.data.turn, step: root.data.step, callId: exec.callId, rootCallId: root.data.callId, name: event.data.name, argsHash };
   // Only the native error produced before admission proves no ledger should
   // exist. Unknown failures still require authoritative accounting; even this
   // rejected call remains settled and cannot itself be replayed.
-  const hasSettledCalls = calls.some(({ interaction, call }) => {
-    if (interaction?.interactionId !== found.interaction!.interactionId || !toolNames.has(call.name)) return false;
-    const event = results.get(call.eventSeq);
+  const hasSettledCalls = calls.some(({ interaction: owner, event: start }) => {
+    if (owner?.interactionId !== interaction.interactionId || !toolNames.has(start.data.name)) return false;
+    const event = results.get(start.seq);
     if (!event) return false;
     const { error } = event.data;
     const message = event.type === 'tool/result' ? event.data.message : event.data;
@@ -172,5 +179,5 @@ export function resolveCallIdentity(exec: ToolExecution, toolNames: ReadonlySet<
     return !(error.name === 'RecallError' && (error.code === 'timeout_policy_unavailable' || error.code === 'provenance_write_failed'
       || (error.code === 'ledger_missing' && text === `Error: ${missingPriorBudget}`)));
   });
-  return { interaction: found.interaction, call: found.call, hasSettledCalls, settled: results.has(found.call.eventSeq) };
+  return { interaction, call, hasSettledCalls, settled: results.has(call.eventSeq) };
 }

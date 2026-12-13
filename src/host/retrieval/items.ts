@@ -1,27 +1,32 @@
+import type { Context } from '@deepseek-ai/cordis';
 import type { CanonicalRecord } from '../history/records.js';
 import { RecallError, type ResultItem, type RecallResult, type AttachmentResult } from '../protocol.js';
 import { recordLocator, recordKey, referencePlaceholder, type RecallReferenceStore } from '../state/reference-store.js';
 import { textTokens, unicodeBoundary } from './output.js';
 import type { MatchSpan } from './matcher.js';
-import { recordAttachments, attachmentMetadata } from '../attachments/attachments.js';
+import { recordAttachments, attachmentMetadata, type AttachmentSource } from '../attachments/attachments.js';
 
-function sourceItem(record: CanonicalRecord, content: string, start: number, end: number, fullLength: number): ResultItem {
+function sourceItem(record: CanonicalRecord, content: string, start: number, end: number, fullLength: number, attachments: AttachmentSource[]): ResultItem {
   const ref = referencePlaceholder, o = record.origin;
   return {
     ref, source: { seq: o.seq, blocks: record.blocks.map(b => b.index), role: record.role, kind: record.kind,
       time: o.time, turn: o.turn, step: o.step, inherited: o.inherited, authorship: o.authorship, messageId: o.messageId,
       ...(record.tool ? { callId: record.tool.callId, tool: record.tool.name } : {}) },
     content, contentComplete: start === 0 && end === fullLength, start, end, omittedBefore: start > 0, omittedAfter: end < fullLength,
-    attachments: recordAttachments(record).map(source => attachmentMetadata(ref, source)),
+    attachments: attachments.map(source => attachmentMetadata(ref, source)),
   };
 }
 
 /** Candidate sizing has no storage side effects. Only final page objects acquire durable refs. */
 export class PageReferences {
   private readonly sources = new WeakMap<object, CanonicalRecord>();
-  constructor(private readonly store: RecallReferenceStore) {}
+  private readonly attachments = new WeakMap<CanonicalRecord, AttachmentSource[]>();
+  constructor(private readonly store: RecallReferenceStore, private readonly admission?: Context['recallAttachments']) {}
   item(record: CanonicalRecord, content: string, start: number, end: number, fullLength: number): ResultItem {
-    const item = sourceItem(record, content, start, end, fullLength);
+    // Binary-searching a preview may size the same long text many times.
+    let sources = this.attachments.get(record);
+    if (!sources) { sources = recordAttachments(record, this.admission); this.attachments.set(record, sources); }
+    const item = sourceItem(record, content, start, end, fullLength, sources);
     this.sources.set(item, record); return item;
   }
   attachment(record: CanonicalRecord, result: AttachmentResult): AttachmentResult { this.sources.set(result, record); return result; }
@@ -57,8 +62,8 @@ export function previewWindow(text: string, matches: readonly MatchSpan[], cap: 
   let { start, end } = candidate(low);
   // Prefer the outermost available boundaries while retaining the central hit.
   const section = text.slice(start, end), boundaries = [...section.matchAll(/\n\n|\r?\n|[。！？.!?](?:\s|$)/g)].map(m => start + m.index! + m[0].length);
-  const left = boundaries.find(b => b <= center), right = boundaries.filter(b => b > center).at(-1);
-  if (left !== undefined) start = left;
-  if (right !== undefined) end = right;
+  const left = boundaries[0], right = boundaries.at(-1);
+  if (left !== undefined && left <= (first?.start ?? center)) start = left;
+  if (right !== undefined && right > center && right >= (first?.end ?? center)) end = right;
   return { start, end };
 }

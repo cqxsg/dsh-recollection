@@ -40,12 +40,12 @@ try {
     const image = await ctx.attachments.saveImage({ data: fixturePng(), mediaType: 'image/png' });
     const spill = await ctx.spillStore.saveText({ owner: { sessionId: id }, source: { kind: 'tool', toolName: 'example', callId: 'old-spill-call', label: 'result' }, suggestedName: 'original.txt', content: 'persistent full original spill' });
     const aged = new Date(Date.now() - 90 * 86400000); await utimes(spill.locator, aged, aged);
-    await seed(id, [text('needle @versioned.txt\n' + 'original 中文😀\n'.repeat(1600)), { type: 'file', attachment: file }, { type: 'image', attachment: image }], spill);
+    await seed(id, [text('needle @@ @missing.txt @versioned.txt\n' + 'original 中文😀\n'.repeat(1600)), { type: 'file', attachment: file }, { type: 'image', attachment: image }], spill);
     await ctx.recallAttachments.idleAdmissions(); await until(() => ctx.recallHashes.records().find(r => r.source.sessionId === id)?.state === 'saved');
     const baseline = ctx.recallHashes.records().find(r => r.source.sessionId === id), agent = await resume();
     let page = (await h.search(agent)).value; const items = [...page.items]; while (page.nextCursor) { page = (await h.next(agent, page.nextCursor)).value; items.push(...page.items); }
     const media = items.find(i => i.attachments.some(a => a.type === 'file')), spillItem = items.find(i => i.attachments.some(a => a.type === 'spill'));
-    assert.ok(media); assert.ok(spillItem);
+    assert.ok(media); assert.ok(spillItem); assert.deepEqual(media.attachments.filter(a => a.type === 'path').map(a => a.metadata.path), ['versioned.txt']);
     const first = await call(agent, select(media, 'both')); assert.equal(first.status, 'ok'); assert.ok(first.nextCursor);
     const saved = { pid: process.pid, media, spillItem, spill, filePath: ctx.attachments.fileHostPath(file), imagePath: ctx.attachments.imageHostPath(image), baseline,
       cursor: first.nextCursor, budget: ctx.recallBudget.state(currentInteraction(agent.session)), interactionId: currentInteraction(agent.session).interactionId };
@@ -98,6 +98,9 @@ try {
       partial = await call(agent, { action: 'read', ref: saved.media.ref, target: 'both', attachments: saved.media.attachments.filter(a => a.type !== 'path').map(a => a.ref) });
       assert.equal(partial.attachmentResults.find(f => f.type === 'file').state, 'missing'); assert.equal(partial.attachmentResults.find(f => f.type === 'image').state, 'accessible');
       assert.equal(partial.sourceComplete, false);
+      // Attachment statuses can consume the first page before any long text fits.
+      const textPage = partial.items.length ? partial : await call(agent, { action: 'next', cursor: partial.nextCursor });
+      assert.deepEqual(textPage.items[0].attachments.filter(a => a.type === 'path').map(a => a.metadata.path), ['versioned.txt']);
       const missingSpill = await call(agent, select(saved.spillItem, 'both')); assert.equal(missingSpill.attachmentResults[0].state, 'missing'); assert.equal(missingSpill.sourceComplete, false); assert.ok(missingSpill.items.some(i => i.content.includes('needle old preview')));
     }
     await writeFile(join(root, `${mode}-evidence.json`), JSON.stringify({ mode, pid: process.pid, root: ctx.spillStore.root, pending, files, expired: expired?.budget, before, after: ctx.recallBudget.state(currentInteraction(agent.session)), oldSpill: spilled, partial }, null, 2));

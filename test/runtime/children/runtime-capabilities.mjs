@@ -54,7 +54,7 @@ try {
   const search = ctx.recallTools.search;
   await writeFile('optional.txt', 'historical attachment');
   h = recallHarness(ctx);
-  const { agent } = await h.seed(`capability-${mode}`, ['needle @optional.txt']);
+  const { agent } = await h.seed(`capability-${mode}`, ['needle @optional.txt @@ @missing.txt']);
   if (mode === 'hash-paused') {
     await entered.promise;
     cancelExtra = ctx.recallPreparation.scheduleHash('extra-probe', agent.id, async () => { extraHashStarted = true; return true; }, () => {});
@@ -67,6 +67,7 @@ try {
   const found = await h.search(agent);
   assert.equal(found.value?.status, 'ok', JSON.stringify(found));
   if (mode === 'prompt-failure' || mode === 'prompt-absent') assert.equal(h.model.requests.some(r => r.sessionId === agent.id && r.hasRecallUsage), false);
+  assert.deepEqual(found.value.items[0].attachments.map(a => a.metadata.path), ['optional.txt']);
   const ref = found.value.items[0].ref;
   assert.equal((await h.read(agent, ref)).value.status, 'ok');
   if (mode === 'hash-paused') {

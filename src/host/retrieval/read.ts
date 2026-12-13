@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
-import type { SessionHeader } from '@deepseek-ai/dsh-session';
+import type { HistorySnapshot } from '../history/history.js';
 import { RecallError, type ReadRequest, type RecallResult, type ResultItem, type AttachmentResult } from '../protocol.js';
 import { recordLocator, recordKey, referencePlaceholder } from '../state/reference-store.js';
 import { cursorPlaceholder, type CursorTarget } from '../state/cursors.js';
@@ -24,7 +24,7 @@ interface ReadState {
   sessionId: string; anchor: string; cursor: number; fingerprint: string; scope: 'record' | 'context' | 'turn';
   before: number; after: number; ids: string[]; units: { start: number; end: number }[]; gaps: string[]; boundaries: string[];
   textChars: (number | null)[];
-  header: SessionHeader; target?: 'attachments' | 'both'; files?: { record: CanonicalRecord; source: AttachmentSource }[];
+  target?: 'attachments' | 'both'; files?: { record: CanonicalRecord; source: AttachmentSource }[];
   fileGaps: Map<number, string>;
   memory?: MemoryHolder | undefined;
 }
@@ -74,6 +74,16 @@ export class RecallReadEngine {
   private async read(request: ReadRequest, exec: ToolExecution, reservation: Reservation, timeline: CallTimeline): Promise<BusinessPage> {
     timeline.check();
     const sessionId = exec.agent!.session.id;
+    // Resolve the anchor, load all batches and bind attachment paths against one
+    // immutable lease. Publish only once, outside the retryable snapshot scope.
+    const draft = await timeline.retry(() => this.ctx.recallHistory.withSnapshot(sessionId,
+      (snapshot, signal) => this.draft(request, exec, reservation, timeline, snapshot, signal),
+      timeline.signal, { waitForQuiescence: true }));
+    return { result: await this.publish(draft, timeline) };
+  }
+  private async draft(request: ReadRequest, exec: ToolExecution, reservation: Reservation, timeline: CallTimeline, snapshot: HistorySnapshot, signal: AbortSignal) {
+    const sessionId = exec.agent!.session.id;
+    let cut = snapshot;
     let state: ReadState, index = 0, offset = 0, fileIndex = 0;
     if (request.action === 'next') {
       const cursor = this.ctx.recallCursors.resolve(request.cursor, sessionId, 'read');
@@ -81,20 +91,22 @@ export class RecallReadEngine {
       index = cursor.locator.index; offset = cursor.locator.charOffset; fileIndex = cursor.kind === 'files' ? cursor.locator.fileIndex : 0;
       if (!known || known.sessionId !== sessionId || known.anchor !== anchor || !!known.target !== (cursor.kind === 'files') || !this.issued.has(cursor.pageId)) {
         // A saved locator recovers its verified anchor, never an assumed fixed range.
-        await this.reference(anchor, exec, timeline);
+        await this.reference(anchor, snapshot, signal);
         throw new RecallError('stale_reference', 'The cursor mapping is available, but its fixed read range is no longer available.', true, `The original source remains verified: ref=${anchor}.`, cursor.pageId);
       }
       state = known;
+      cut = historyPrefix(snapshot, state.cursor);
+      if (await fingerprintHistory(cut, signal) !== state.fingerprint) throw new RecallError('stale_reference', 'Fixed read source changed; no cursor was advanced.', true);
       if (this.ctx.recallBudget.state(reservation.interaction)?.calls.some(c => c.page === cursor.pageId && c.state === 'completed' && nativeCallDelivered(exec, c))) throw new RecallError('duplicate_page', 'This fixed read page was already returned successfully.', true, 'The submitted cursor identifies the already delivered page.', cursor.pageId);
     } else {
-      const info = await this.reference(request.ref, exec, timeline);
+      const info = await this.reference(request.ref, snapshot, signal);
       const scope = request.target === 'attachments' ? 'record' : request.scope;
       const position = info.index.records.findIndex(r => r.id === info.record.id);
       const first = scope === 'context' ? Math.max(0, position - this.config.contextBefore) : position;
       const last = scope === 'context' ? Math.min(info.index.records.length, position + this.config.contextAfter + 1) : position + 1;
       const selected = scope === 'turn' && info.record.origin.turn !== null
         ? info.index.records.filter(r => r.origin.turn === info.record.origin.turn) : info.index.records.slice(first, last);
-      const ids = new Set(selected.map(r => r.id)), gaps: string[] = [];
+      const ids = new Set(selected.map(r => r.id)), gaps = [...info.index.gaps];
       if (scope === 'turn' && info.record.origin.turn === null) gaps.push('turn_identity_unavailable');
       for (const record of selected) if (record.tool && request.target !== 'attachments') {
         const pair = info.index.pairs.find(p => p.id === record.tool!.pairId);
@@ -111,13 +123,13 @@ export class RecallReadEngine {
       const units: ReadState['units'] = [];
       for (const interval of intervals) { const previous = units.at(-1); if (previous && interval.start < previous.end) previous.end = Math.max(previous.end, interval.end); else units.push(interval); }
       state = { sessionId, anchor: request.ref, cursor: info.cursor, fingerprint: info.fingerprint, scope,
-        header: info.header, fileGaps: new Map(), before: this.config.contextBefore, after: this.config.contextAfter,
+        fileGaps: new Map(), before: this.config.contextBefore, after: this.config.contextAfter,
         ids: request.target === 'attachments' ? [] : ordered.map(r => r.id), units, gaps: [...new Set(gaps)],
         textChars: request.target === 'attachments' ? [] : ordered.map(r => r.textChars),
         boundaries: scope === 'context' ? [...(first === 0 ? ['history_start'] : []), ...(last === info.index.records.length ? ['fixed_snapshot_end'] : [])] : [] };
       if (request.target !== 'text') {
-        const records = await this.load(ordered.map(r => r.id), state, exec, timeline);
-        const available = new Map(records.flatMap(record => recordAttachments(record).map(source => [JSON.stringify([recordKey(recordLocator(record)), source.selector]), { record, source }] as const)));
+        const records = await this.load(ordered.map(r => r.id), cut, signal);
+        const available = new Map(records.flatMap(record => recordAttachments(record, this.ctx.get('recallAttachments')).map(source => [JSON.stringify([recordKey(recordLocator(record)), source.selector]), { record, source }] as const)));
         const invalid: string[] = [], files: NonNullable<ReadState['files']> = [];
         for (const ref of new Set(request.attachments)) {
           const separator = ref.indexOf(':');
@@ -139,40 +151,30 @@ export class RecallReadEngine {
       catch (error) { memory?.dispose(); throw error; }
       state.memory = memory; this.states.get(key)?.memory?.dispose(); this.states.set(key, state);
     }
-    await verifyHistoryCut(this.ctx, sessionId, state.cursor, state.fingerprint, timeline);
-    return { result: await this.page(state, index, offset, exec, reservation, timeline, fileIndex) };
+    return this.page(state, index, offset, exec, reservation, timeline, cut, signal, fileIndex);
   }
-  private async reference(ref: string, exec: ToolExecution, timeline: CallTimeline) {
-    const locator = this.ctx.recallReferences.resolve(ref, exec.agent!.session.id);
-    const { sessionId, formatVersion: format, historyId, seq, recordId: id, fingerprint } = locator;
-    timeline.check();
-    const info = await timeline.retry(() => this.ctx.recallHistory.withSnapshot(exec.agent!.session.id, async (snapshot, signal) => {
-      if (snapshot.header.version !== format) throw new RecallError('stale_reference', 'Native format differs from the source ref.', true);
-      const index = indexHistoryRecords(snapshot, this.ctx.sessions.messageProjections, signal);
-      if (index.historyId !== historyId || !index.records.some(r => r.id === id && r.origin.seq === seq)) throw new RecallError('stale_reference', 'Ref does not identify an eligible original native record.', true);
-      return { index, header: structuredClone(snapshot.header), cursor: snapshot.cursor, fingerprint: await fingerprintHistory(snapshot, signal) };
-    }, timeline.signal, { waitForQuiescence: true }));
-    const fixed = { sessionId, cursor: info.cursor, fingerprint: info.fingerprint };
-    const [record] = await this.load([id], fixed, exec, timeline);
+  private async reference(ref: string, snapshot: HistorySnapshot, signal: AbortSignal) {
+    const locator = this.ctx.recallReferences.resolve(ref, snapshot.header.id);
+    const { formatVersion: format, historyId, seq, recordId: id, fingerprint } = locator;
+    if (snapshot.header.version !== format) throw new RecallError('stale_reference', 'Native format differs from the source ref.', true);
+    const index = indexHistoryRecords(snapshot, this.ctx.sessions.messageProjections, signal);
+    if (index.historyId !== historyId || !index.records.some(r => r.id === id && r.origin.seq === seq)) throw new RecallError('stale_reference', 'Ref does not identify an eligible original native record.', true);
+    const proof = await fingerprintHistory(snapshot, signal);
+    const [record] = await this.load([id], snapshot, signal);
     if (!record || record.fingerprint !== fingerprint || recordKey(recordLocator(record)) !== locator.recordKey) throw new RecallError('stale_reference', 'Original record content/provenance no longer matches the source ref.', true, 'The reference is bound to the original record content and provenance.', ref);
-    return { ...info, record };
+    return { index, cursor: snapshot.cursor, fingerprint: proof, record };
   }
-  private async load(ids: string[], state: Pick<ReadState, 'sessionId' | 'cursor' | 'fingerprint'>, exec: ToolExecution, timeline: CallTimeline): Promise<readonly CanonicalRecord[]> {
+  private async load(ids: string[], cut: HistorySnapshot, signal: AbortSignal): Promise<readonly CanonicalRecord[]> {
+    const cache = this.cache(cut.header.id);
     while (true) {
-      timeline.check();
-      const result = await timeline.retry(() => this.ctx.recallHistory.withSnapshot(exec.agent!.session.id, async (snapshot, signal) => {
-        const cut = historyPrefix(snapshot, state.cursor);
-        if (await fingerprintHistory(cut, signal) !== state.fingerprint) throw new RecallError('stale_reference', 'Fixed read source changed; no cursor was advanced.', true);
-        const cache = this.cache(state.sessionId);
-        const batch = await cache.prepareBatch(cut, this.ctx.sessions.messageProjections, { selection: { kind: 'records', recordIds: ids } }, signal);
-        return batch.status === 'complete' ? cache.records(batch) : undefined;
-      }, timeline.signal, { waitForQuiescence: true }));
-      if (result) return result;
+      signal.throwIfAborted();
+      const batch = await cache.prepareBatch(cut, this.ctx.sessions.messageProjections, { selection: { kind: 'records', recordIds: ids } }, signal);
+      if (batch.status === 'complete') return cache.records(batch);
       await new Promise<void>(resolve => setImmediate(resolve));
     }
   }
-  private async page(state: ReadState, initialIndex: number, initialOffset: number, exec: ToolExecution, reservation: Reservation, timeline: CallTimeline, initialFile = 0): Promise<RecallResult> {
-    const references = new PageReferences(this.ctx.recallReferences);
+  private async page(state: ReadState, initialIndex: number, initialOffset: number, exec: ToolExecution, reservation: Reservation, timeline: CallTimeline, cut: HistorySnapshot, signal: AbortSignal, initialFile: number) {
+    const references = new PageReferences(this.ctx.recallReferences, this.ctx.get('recallAttachments'));
     const files = state.files ?? [];
     if (initialIndex < 0 || initialIndex > state.ids.length || initialOffset < 0 || initialFile > files.length || initialFile < 0
       || initialIndex === state.ids.length && (initialOffset !== 0 || initialFile === files.length)) throw new RecallError('stale_reference', 'Read cursor is outside the fixed range.', true);
@@ -190,7 +192,7 @@ export class RecallReadEngine {
     });
     for (; atFile < files.length; atFile++) {
       timeline.check(); const file = files[atFile]!;
-      const result = references.attachment(file.record, await readAttachment(this.ctx, exec.agent!.ctx, state.header, file.record, file.source, this.config, timeline.signal, referencePlaceholder));
+      const result = references.attachment(file.record, await readAttachment(this.ctx, exec.agent!.ctx, cut, file.record, file.source, this.config, signal, referencePlaceholder));
       timeline.check();
       const candidate = build([], initialIndex, initialOffset, [...attachmentResults, result], atFile + 1);
       if (pageTokens(candidate) > limit) {
@@ -216,11 +218,11 @@ export class RecallReadEngine {
           while (end < state.ids.length && end - at < batchLimit && chars + (state.textChars[end] ?? Infinity) <= available) {
             chars += state.textChars[end]!; end++;
           }
-          try { batch = await this.load(state.ids.slice(at, end), state, exec, timeline); }
+          try { batch = await this.load(state.ids.slice(at, end), cut, signal); }
           catch (error) {
             if (end === at + 1 || !(error instanceof RecallError) || error.code !== 'cache_resource_limit') throw error;
             batchLimit = 1;
-            batch = await this.load([state.ids[at]!], state, exec, timeline);
+            batch = await this.load([state.ids[at]!], cut, signal);
           }
           batchStart = at;
         }
@@ -250,6 +252,10 @@ export class RecallReadEngine {
       verifyPageOutput(build([c.item], index, offset), limit); items.push(c.item); break;
     }
     const result = verifyPageOutput(build(items, index, offset), limit);
+    return { result, references, state, attachmentResults, initialFile, index, offset, atFile, limit };
+  }
+  private async publish(draft: Awaited<ReturnType<RecallReadEngine['draft']>>, timeline: CallTimeline): Promise<RecallResult> {
+    const { result, references, state, attachmentResults, initialFile, index, offset, atFile, limit } = draft;
     await references.publish(result, state.sessionId, timeline.signal);
     const fileGaps = new Map(state.fileGaps);
     attachmentResults.forEach((file, i) => { if (file.state === 'accessible') fileGaps.delete(initialFile + i); else fileGaps.set(initialFile + i, file.state); });

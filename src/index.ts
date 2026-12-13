@@ -95,8 +95,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   optional('command previews', () => ctx.plugin(commandPreviews));
   if (config.enabled && config.attachmentHashing) {
     optional('attachment hashing', () => ctx.plugin(RecallHashLedger, options));
-    optional('attachment admission', () => ctx.plugin(RecallAttachmentService));
   }
+  if (config.enabled) optional('attachment admission', () => ctx.plugin(RecallAttachmentService));
   if (config.diagnostics) {
     optional('diagnostic ledger', () => ctx.plugin(RecallCallLedger));
     optional('diagnostic tools', () => ctx.plugin(RecallDiagnosticTools, { timeoutMs: config.diagnosticTimeoutMs }));

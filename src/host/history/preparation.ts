@@ -1,8 +1,7 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
 import { HarnessError } from '@deepseek-ai/dsh-llm';
 import { performance } from 'node:perf_hooks';
-import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session';
-import { isReplacementSurfaceEvent } from '@deepseek-ai/dsh-session/surface';
+import { isReplacementSurfaceEvent, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session';
 import type { ViewState } from '../../shared/view-protocol.js';
 import { snapshotPrefix, type HistorySnapshot } from './history.js';
 import { fingerprintHistory, HistoryRecordCache, type CanonicalRecord, type PreparedRecordBatch, type RecordBatchOptions } from './records.js';
@@ -74,6 +73,7 @@ interface Task {
   demand: number | undefined;
   minimum: number;
   unpin?: (() => void) | undefined;
+  draining?: Promise<void>;
 }
 interface HashTask {
   kind: 'hash'; key: string; sessionId: SessionId; order: number; waiters: number;
@@ -130,6 +130,9 @@ export class RecallPreparationService extends Service {
   private readonly maxBufferedEvents: number;
   private readonly batch: Omit<RecordBatchOptions, 'selection'>;
   private active: Entry | undefined;
+  private acquiring: { task: Task; pause: AbortController } | undefined;
+  private interrupt: ReturnType<typeof setImmediate> | undefined;
+  private readonly drains = new Set<Promise<void>>();
   private scheduled: ReturnType<typeof setImmediate> | undefined;
   private running: Promise<void> | undefined;
   private hashing: Promise<void> | undefined;
@@ -156,6 +159,7 @@ export class RecallPreparationService extends Service {
     ctx.effect(() => async () => {
       this.closed = true;
       if (this.scheduled) clearImmediate(this.scheduled);
+      if (this.interrupt) clearImmediate(this.interrupt);
       this.scheduled = undefined;
       const error = new RecallPreparationError('recall/preparation-unloaded', 'Recall preparation service unloaded');
       this.lifetime.abort(error); this.supplemental.clear();
@@ -169,6 +173,7 @@ export class RecallPreparationService extends Service {
       this.scheduler.clear();
       // withSnapshot drains the provider and callback, including a late lease.
       await this.running;
+      await Promise.all(this.drains);
       await this.hashing;
       this.entries.clear();
     });
@@ -241,6 +246,7 @@ export class RecallPreparationService extends Service {
       const cancel = () => {
         entry.waiters.delete(waiter); waiter.detach();
         if (entry.task) entry.task.waiters = entry.waiters.size;
+        if (!entry.waiters.size) this.yieldWarmup();
         reject(signal!.reason);
       };
       const waiter: Waiter = { demand: entry.demand, resolve, reject, detach: () => { signal?.removeEventListener('abort', cancel); unpin?.(); } };
@@ -248,6 +254,7 @@ export class RecallPreparationService extends Service {
       signal?.addEventListener('abort', cancel, { once: true });
     });
     this.enqueue(entry);
+    this.yieldWarmup();
     return pending;
   }
 
@@ -259,10 +266,11 @@ export class RecallPreparationService extends Service {
 
   status(id: SessionId): PreparationStatus | undefined {
     const entry = this.entries.get(id);
+    const level = entry?.task && this.scheduler.priority(entry.task);
     return entry && Object.freeze({ sessionId: id, state: entry.state, cursor: entry.cursor, targetCursor: entry.target?.cursor ?? null,
       preparedCursor: entry.prepared?.cursor ?? null, waiters: entry.waiters.size, bufferedEvents: entry.buffer.size,
       records: entry.cache.stats().records, batches: entry.batches, observations: entry.observations, error: entry.error === undefined ? null : errorCode(entry.error),
-      priority: entry.task ? ({ 0: 'current', 2: 'waiting', 4: 'background' } as const)[this.scheduler.priority(entry.task) as 0 | 2 | 4] : null,
+      priority: level === undefined ? null : level === 1 ? 'waiting' : level === 4 ? 'background' : 'current',
       queueOrder: entry.task?.order ?? null, preemptions: entry.preemptions, timings: Object.freeze({ ...entry.timings }) });
   }
   snapshot(): readonly PreparationStatus[] { return Object.freeze([...this.entries.keys()].map(id => this.status(id)!)); }
@@ -346,6 +354,7 @@ export class RecallPreparationService extends Service {
   holdOperation(sessionId: SessionId): (() => void) & { readonly ticket: OperationTicket } {
     const task: OperationTask = { kind: 'operation', sessionId, order: ++this.nextOrder, waiters: 0 };
     this.supplemental.add(task); this.scheduler.update(this.tasks(), this.ctx.recallPages.snapshot());
+    this.yieldWarmup();
     return Object.assign(() => { this.supplemental.delete(task); this.scheduler.finish(task); this.kick(); }, {
       ticket: Object.freeze({ sessionId, order: task.order, priority: () => this.scheduler.priority(task) }),
     });
@@ -353,6 +362,19 @@ export class RecallPreparationService extends Service {
   workSnapshot() {
     this.scheduler.update(this.tasks(), this.ctx.recallPages.snapshot());
     return this.tasks().map(t => ({ sessionId: t.sessionId, kind: t.kind, order: t.order, priority: this.scheduler.priority(t), ...(t.kind === 'hash' ? { key: t.key } : {}) }));
+  }
+  // Recheck on the next turn: a fast observation may already have completed,
+  // or a real caller may have joined the same preparation in the meantime.
+  private yieldWarmup(): void {
+    if (this.closed || !this.acquiring || this.acquiring.task.waiters || this.interrupt) return;
+    this.interrupt = this.ctx.agents.withoutInitiator(() => setImmediate(() => {
+      this.interrupt = undefined;
+      const active = this.acquiring;
+      if (!active || active.task.waiters || this.closed) return;
+      if (this.tasks().some(t => t.sessionId !== active.task.sessionId && (t.kind === 'operation' || t.waiters > 0))) {
+        active.pause.abort(new DOMException('Preheat yielded to a recall request', 'AbortError'));
+      }
+    }));
   }
   private kick(): void {
     if (this.closed) return;
@@ -379,7 +401,8 @@ export class RecallPreparationService extends Service {
 
   /** One batch owns one native lease; unfinished targets survive return. */
   private async runBatch(task: Task): Promise<void> {
-    const entry = task.entry, epoch = entry.epoch, signal = entry.abort.signal;
+    const entry = task.entry, epoch = entry.epoch, pause = new AbortController();
+    const signal = AbortSignal.any([entry.abort.signal, pause.signal]);
     if (task.demand === undefined) { task.demand = entry.demand; task.minimum = entry.rescanAt; }
     const demand = task.demand, minimum = task.minimum;
     const started = performance.now();
@@ -391,7 +414,9 @@ export class RecallPreparationService extends Service {
       const instance = this.ctx.sessions.get(entry.id);
       entry.instance = instance ? new WeakRef(instance) : undefined;
       signal.throwIfAborted();
+      this.acquiring = { task, pause };
       const batch = await this.ctx.recallHistory.withSnapshot(entry.id, async (snapshot, scope) => {
+        this.acquiring = undefined;
         acquisition?.field('source', snapshot.source); acquisition?.end();
         const observedAt = performance.now();
         entry.timings.observationMs += observedAt - started;
@@ -424,7 +449,16 @@ export class RecallPreparationService extends Service {
         entry.timings.metadataMs += timings!.metadataMs;
         entry.timings.extractionMs += timings!.extractionMs;
         return batch;
-      }, signal, { waitForQuiescence: true });
+      }, signal, { waitForQuiescence: true, deferAbortedAcquisition: settled => {
+        // A late provider can only dispose its lease. Suppress another speculative
+        // start until it settles, while real demand may still use a fresh lease.
+        this.drains.add(settled); task.draining = settled;
+        void settled.then(() => {
+          this.drains.delete(settled);
+          if (task.draining === settled) delete task.draining;
+          this.kick();
+        });
+      } });
       signal.throwIfAborted(); entry.batches++;
       trace?.field('targetCursor', batch.cursor); trace?.field('status', batch.status);
       trace?.count('preparedRecords', batch.preparedInBatch); trace?.count('reusedRecords', batch.reusedRecords); trace?.end();
@@ -442,14 +476,19 @@ export class RecallPreparationService extends Service {
       this.scheduler.finish(task); entry.task = undefined;
       return;
     } catch (error) {
-      acquisition?.end('failed'); trace?.end(signal.aborted ? 'cancelled' : 'failed');
+      acquisition?.end(signal.aborted ? 'cancelled' : 'failed'); trace?.end(signal.aborted ? 'cancelled' : 'failed');
       if (this.closed || epoch !== entry.epoch) return;
+      if (pause.signal.aborted) {
+        entry.state = 'queued';
+        return;
+      }
       entry.epoch++; entry.cache.clear(); entry.seal = undefined; this.forgetPrepared(entry); entry.target = undefined;
       entry.buffer.clear(); entry.state = 'failed'; entry.error = error;
       this.rejectWaiters(entry, error);
       this.scheduler.finish(task); entry.task = undefined;
     } finally {
-      if (this.closed || entry.task !== task) { task.unpin?.(); task.unpin = undefined; }
+      this.acquiring = undefined;
+      if (this.closed || entry.task !== task || pause.signal.aborted) { task.unpin?.(); task.unpin = undefined; }
     }
   }
 
@@ -458,13 +497,17 @@ export class RecallPreparationService extends Service {
     while (!this.closed) {
       const all = this.tasks(), pages = this.ctx.recallPages.snapshot();
       this.scheduler.update(all, pages);
-      const candidates = all.filter(t => (t.kind !== 'hash' || !this.hashing) && (t.kind !== 'operation' || this.scheduler.priority(t) === 0));
-      let task = this.scheduler.select(candidates, pages);
-      if (task?.kind === 'operation') {
-        task = candidates.filter((t): t is Task => t.kind === 'history' && this.scheduler.priority(t) === 0).sort((a, b) => a.order - b.order)[0];
-        if (!task) break; // release/new history demand wakes the pump; no polling.
-      }
-      if (!task) break;
+      const calls = all.filter(t => t.kind === 'operation');
+      const foreground = calls.find(t => this.scheduler.priority(t) === 0);
+      const task = this.scheduler.select(all, pages, t => {
+        if (t.kind === 'operation') return false;
+        if (t.kind === 'hash') return !this.hashing && !calls.length;
+        if (!t.waiters) return !calls.length && !t.draining;
+        // A foreground call can lose focus before it requests its own history.
+        // Its prerequisite must still run. P1 calls never block their peers.
+        return !foreground || t.sessionId === foreground.sessionId;
+      });
+      if (!task || task.kind === 'operation') break;
       if (previous?.kind === 'history' && previous !== task && previous.entry.task === previous) previous.entry.preemptions++;
       if (task.kind === 'hash') {
         // At most one hash batch owns I/O, but its provider wait cannot hold

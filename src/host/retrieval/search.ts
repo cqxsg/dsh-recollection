@@ -13,13 +13,14 @@ import type { CallTimeline } from '../runtime/deadline.js';
 import { effectiveSpill, pageBudget, pageTokens, verifyPageOutput } from './output.js';
 import { resultGuidance, type BusinessPage } from '../runtime/control.js';
 import { previewWindow, PageReferences } from './items.js';
+import { sourceGaps } from '../history/range.js';
 import { verifyHistoryCut } from '../history/sources.js';
 import type {} from '../history/preparation.js';
 import { retainedBytes, type MemoryHolder } from '../runtime/memory.js';
 
 interface QueryState {
   id: string; sessionId: string; terms: SearchTerms; cursor: number; fingerprint: string;
-  records: readonly CanonicalRecord[]; matches: RecordMatch[]; scanned: number; complete: boolean; busy: boolean; issued: Set<string>;
+  gaps: string[]; records: readonly CanonicalRecord[]; matches: RecordMatch[]; scanned: number; complete: boolean; busy: boolean; issued: Set<string>;
   memory?: MemoryHolder | undefined;
 }
 /** Per-query concurrency; oversized complete records remain alone. Not a model argument. */
@@ -71,16 +72,21 @@ export class RecallSearchEngine {
       order = request.order;
       const pendingKey = argumentsHash([reservation.interaction, queryTermsId(request)]);
       const pending = this.incomplete.get(pendingKey);
+      let verified = false;
       if (pending) query = pending;
       else {
         const prepared = await timeline.prepare(signal => this.ctx.recallPreparation.wait(sessionId, signal));
         const records = this.ctx.recallPreparation.records(prepared).filter(r => (!request.roles || request.roles.includes(r.role)) && (!request.kinds || request.kinds.includes(r.kind)));
-        const id = logicalQueryId(request, [prepared.batch.historyId, records.map(r => [r.id, r.fingerprint])]);
+        const gaps = sourceGaps(prepared.batch.range);
+        const id = logicalQueryId(request, [prepared.batch.historyId, records.map(r => [r.id, r.fingerprint]), ...gaps]);
         const existing = this.queries.get(id);
         const prior = this.ctx.recallBudget.state(reservation.interaction);
         if (existing?.complete && prior?.queries.some(q => q.id === id && q.complete)
           && prior.calls.some(c => c.query === id && c.state === 'completed' && nativeCallDelivered(exec, c))) throw new RecallError('duplicate_query', 'This search is already complete for the same conditions and effective history range.', true, 'Use its last nextCursor for remaining results, or change the search conditions.', id);
-        query = existing ?? { id, sessionId, terms: request, cursor: prepared.cursor, fingerprint: prepared.fingerprint, records, matches: [], scanned: 0, complete: false, busy: false, issued: new Set() };
+        query = existing ?? { id, sessionId, terms: request, cursor: prepared.cursor, fingerprint: prepared.fingerprint, gaps, records, matches: [], scanned: 0, complete: false, busy: false, issued: new Set() };
+        // wait() just verified this immutable cut. A cached query may have
+        // the same eligible records but a different cursor or source proof.
+        verified = query.cursor === prepared.cursor && query.fingerprint === prepared.fingerprint;
         if (!existing) {
           const owned = query;
           const memory = this.ctx.get('recallMemory')?.budget.hold(sessionId, 'search-result', () => this.drop(owned));
@@ -93,7 +99,7 @@ export class RecallSearchEngine {
       if (query.busy) throw new RecallError('query_in_flight', 'The same fixed query is already scanning.');
       query.busy = true;
       try {
-        await verifyHistoryCut(this.ctx, sessionId, query.cursor, query.fingerprint, timeline);
+        if (!verified) await verifyHistoryCut(this.ctx, sessionId, query.cursor, query.fingerprint, timeline);
         while (query.scanned < query.records.length) {
           timeline.check();
           const batch: CanonicalRecord[] = []; let chars = 0;
@@ -118,9 +124,11 @@ export class RecallSearchEngine {
           query.scanned += batch.length;
           await new Promise<void>(resolve => setImmediate(resolve));
         }
-        await verifyHistoryCut(this.ctx, sessionId, query.cursor, query.fingerprint, timeline);
+        // page() independently re-observes the cut after matching and publication.
+        const result = await this.page(query, order, start, exec, reservation, timeline);
         query.complete = true;
         for (const [key, pending] of this.incomplete) if (pending === query) this.incomplete.delete(key);
+        return { result, query: query.id, hasMore: result.nextCursor !== undefined };
       } catch (error) {
         if (error instanceof RecallError && error.code === 'stale_reference') this.drop(query);
         throw error;
@@ -130,13 +138,13 @@ export class RecallSearchEngine {
     return { result, query: query.id, hasMore: result.nextCursor !== undefined };
   }
   private async page(query: QueryState, order: SearchTerms['order'], start: number, exec: ToolExecution, reservation: Reservation, timeline: CallTimeline): Promise<RecallResult> {
-    const references = new PageReferences(this.ctx.recallReferences);
+    const references = new PageReferences(this.ctx.recallReferences, this.ctx.get('recallAttachments'));
     const byId = new Map(query.records.map(r => [r.id, r]));
     const hits = order === 'newest' ? [...query.matches].reverse() : query.matches;
     if (!Number.isSafeInteger(start) || start < 0 || (start >= hits.length && start !== 0)) throw new RecallError('stale_reference', 'Search cursor is outside this fixed list.', true);
     const limit = pageBudget(this.config, 'search', effectiveSpill(this.ctx, exec));
     const build = (items: ResultItem[], end: number): RecallResult => resultGuidance({
-      status: 'ok', scanComplete: true, sourceComplete: true, scannedRecords: query.records.length,
+      status: 'ok', scanComplete: true, sourceComplete: !query.gaps.length, ...(query.gaps.length ? { gaps: query.gaps } : {}), scannedRecords: query.records.length,
       totalHits: hits.length, start, end, remaining: hits.length - end, items,
       range: 'fixed eligible original records; later additions/compactions are excluded',
       ...(end < hits.length ? { nextCursor: cursorPlaceholder('search') } : {}),

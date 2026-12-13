@@ -1,7 +1,6 @@
 import { HarnessError, type ContentBlock } from '@deepseek-ai/dsh-llm';
-import { KNOWN_SESSION_EVENT_TYPES, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
-import { foldSurface, isAppendSurfaceEvent, type SessionMessageProjection } from '@deepseek-ai/dsh-session/surface';
-import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import { KNOWN_SESSION_EVENT_TYPES, SESSION_FORMAT_VERSION, isAppendSurfaceEvent, type SessionEvent, type SessionMessageProjection } from '@deepseek-ai/dsh-session';
+import { foldSurface } from './surface.js';
 import type { HistorySnapshot } from './history.js';
 import { DIAGNOSTIC_TOOL_NAME } from '../diagnostics.js';
 import { forwardedRecallResults } from './recall-copies.js';
@@ -49,6 +48,12 @@ export interface HistoryRange {
   readonly parentSession?: string;
   readonly surfaceSeqs: readonly number[];
   readonly sources: readonly RangeSource[];
+  readonly skippedToolEvents?: readonly number[];
+}
+
+const MAX_SKIPPED_TOOL_EVENTS = 3;
+export function sourceGaps(range: HistoryRange): string[] {
+  return range.skippedToolEvents ? [`skipped_unverified_tool_events:${range.skippedToolEvents.length}`] : [];
 }
 
 export class RecallRangeError extends HarnessError {
@@ -214,18 +219,32 @@ export function inspectHistorySources(snapshot: HistorySnapshot, projections: re
       reasons: [...exits].sort((a, b) => a.eventSeq - b.eventSeq),
     };
   };
-  const sources = events.filter(event => reasons.has(event.seq)).flatMap(event => {
-    const original = source(event);
-    return original ? [original as RangeSource] : [];
-  });
+  // Only local provenance failures are recoverable. Never alter native events,
+  // their order, the folded surface or the prefix used for authentication.
+  const originals: OriginalSource[] = [], sources: RangeSource[] = [], skipped: number[] = [];
+  for (const event of events) {
+    let original: OriginalSource | undefined;
+    try { original = source(event); }
+    catch (error) {
+      if (!(error instanceof RecallRangeError) || error.code !== 'recall/range-source-unverified') throw error;
+      if (skipped.length >= MAX_SKIPPED_TOOL_EVENTS) throw new RecallRangeError('recall/range-source-unverified',
+        `More than ${MAX_SKIPPED_TOOL_EVENTS} history events have unverifiable tool provenance`, error);
+      skipped.push(event.seq);
+      continue;
+    }
+    if (!original) continue;
+    originals.push(original);
+    if (original.retention !== 'retained') sources.push(original as RangeSource);
+    else freezeTree(original);
+  }
   const range: HistoryRange = freezeTree({ status: 'classified', sessionId: header.id, formatVersion: header.version, createdAt: header.createdAt,
     cursor, inheritedEventCount, ...(header.parentSession === undefined ? {} : { parentSession: header.parentSession }),
-    surfaceSeqs: [...folded.nodes], sources,
+    surfaceSeqs: [...folded.nodes], sources, ...(skipped.length ? { skippedToolEvents: skipped } : {}),
   });
   // Internal, borrowed view: use and discard within the snapshot callback.
   return { range, forwardedCalls: forwarded.calls, originals: () => {
     void snapshot.events; // Enforce the owning scope even after classification.
-    return events.flatMap(event => { const original = source(event); return original ? [freezeTree(original)] : []; });
+    return originals;
   } };
 }
 

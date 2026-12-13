@@ -23,10 +23,11 @@ function pages() {
 
 test('strict levels reserve both hash positions and never age a background task into waiting', () => {
   assert.deepEqual([
+    preparationPriority('history', true, true), preparationPriority('history', false, true),
     preparationPriority('history', true, false), preparationPriority('hash', true, false),
-    preparationPriority('history', false, true), preparationPriority('hash', false, false),
-    preparationPriority('history', false, false),
-  ], [0, 1, 2, 3, 4]);
+    preparationPriority('history', false, false), preparationPriority('hash', false, false),
+  ], [0, 1, 2, 3, 4, 5]);
+  assert.deepEqual([true, false].map(current => preparationPriority('operation', current, false)), [0, 1]);
   const scheduler = new PreparationScheduler(), old = job('old', 1), waiting = job('waiting', 1_000_000, 1);
   assert.equal(scheduler.select([old, waiting], []), waiting);
 });
@@ -62,7 +63,7 @@ test('A to B to A uses accepted activation order; old-page heartbeats never stea
 
 test('blur, hidden, panel, closed and expired pages retain only the current fixed task', () => {
   for (const change of [{ focused: false }, { visible: false }, { conversationVisible: false }, { closed: true }, 'expire']) {
-    const p = pages(), scheduler = new PreparationScheduler(), a = job('a', 1), waiting = job('b', 2, 1);
+    const p = pages(), scheduler = new PreparationScheduler(), a = job('a', 1, 1), waiting = job('b', 2, 1);
     const report = p.open('page', 'a'); report();
     assert.equal(scheduler.select([a, waiting], p.registry.snapshot()), a);
     if (change === 'expire') p.expire(); else report('a', change);
@@ -89,22 +90,30 @@ test('live waiter removal demotes waiting work; a failed or finished current tas
   const p = pages(), scheduler = new PreparationScheduler(), a = job('a', 1, 1), b = job('b', 2, 1);
   assert.equal(scheduler.select([a, b], []), a);
   a.waiters = 0; assert.equal(scheduler.select([a, b], []), b);
-  p.open('current', 'a')(); assert.equal(scheduler.select([a, b], p.registry.snapshot()), a);
-  assert.equal(scheduler.priority(a), 0, 'current target survives its waiter cancellation');
+  p.open('current', 'a')(); assert.equal(scheduler.select([a, b], p.registry.snapshot()), b);
+  assert.equal(scheduler.priority(a), 2, 'even current preheat yields to a real waiter');
+  a.waiters++; assert.equal(scheduler.select([a, b], p.registry.snapshot()), a);
+  assert.equal(scheduler.priority(a), 0);
+  a.waiters--; assert.equal(scheduler.select([a, b], p.registry.snapshot()), b);
   scheduler.finish(a);
   assert.equal(scheduler.select([b], p.registry.snapshot()), b);
   scheduler.clear(); assert.equal(scheduler.select([], []), undefined);
 });
 
-test('one current session owns its history and hashes; combined five levels survive blur and switch', () => {
+test('one current session owns its history and hashes; combined six levels survive blur and switch', () => {
   const p = pages(), scheduler = new PreparationScheduler();
   const current = job('a', 4), hash = { ...job('a', 5), kind: 'hash' }, waiting = job('b', 2, 1), backgroundHash = { ...job('b', 3), kind: 'hash' }, preheat = job('c', 1);
   const tasks = [preheat, waiting, backgroundHash, current, hash], report = p.open('page', 'a'); report();
+  assert.equal(scheduler.select(tasks, p.registry.snapshot()), waiting);
+  assert.deepEqual([current, hash, waiting, backgroundHash, preheat].map(t => scheduler.priority(t)), [2, 3, 1, 5, 4]);
+  current.waiters++;
   assert.equal(scheduler.select(tasks, p.registry.snapshot()), current);
-  assert.deepEqual([current, hash, waiting, backgroundHash, preheat].map(t => scheduler.priority(t)), [0, 1, 2, 3, 4]);
   report('a', { focused: false }); scheduler.finish(current);
+  assert.equal(scheduler.select(tasks.filter(t => t !== current), p.registry.snapshot()), waiting);
+  waiting.waiters--;
   assert.equal(scheduler.select(tasks.filter(t => t !== current), p.registry.snapshot()), hash);
-  report('b'); assert.equal(scheduler.select(tasks, p.registry.snapshot()), waiting);
-  assert.equal(scheduler.priority(hash), 3); assert.equal(scheduler.priority(backgroundHash), 1);
+  report('b'); assert.equal(scheduler.select(tasks, p.registry.snapshot()), current);
+  assert.equal(scheduler.priority(hash), 5); assert.equal(scheduler.priority(backgroundHash), 3);
+  current.waiters--; assert.equal(scheduler.select(tasks, p.registry.snapshot()), waiting);
   report('a'); assert.equal(scheduler.select(tasks, p.registry.snapshot()), current);
 });

@@ -42,7 +42,7 @@ export async function verifyAttachmentScheduling(ctx) {
       rangeFixture(old.session).user([text('@old.txt')], { kind: 'compact-checkpoint', compactionId: 'injected-summary' }); await old.flush();
       await ctx.recallAttachments.idleAdmissions(); assert.equal(ctx.recallHashes.records().length, 3);
     });
-    await check('real preparation queue executes all five priorities, keeps session FIFO, and pauses lower work during a foreground call', async () => {
+    await check('real preparation queue executes all six priorities, keeps session FIFO, and pauses lower work during a foreground call', async () => {
       const a = await fixture('combined-a'), b = await fixture('combined-b'), c = await fixture('combined-c');
       const trace = [], gate = Promise.withResolvers(), entered = Promise.withResolvers(); let batches = 0;
       // Prime one shared batch, then introduce all higher-priority demand.
@@ -56,11 +56,16 @@ export async function verifyAttachmentScheduling(ctx) {
         report(a.session.id);
         const pendingB = ctx.recallPreparation.wait(b.session.id); ctx.recallPreparation.warm(c.session.id);
         const release = ctx.recallPreparation.holdOperation(a.session.id);
-        gate.resolve(); await until(() => ctx.recallPreparation.status(a.session.id)?.state === 'ready');
-        const checkpoint = trace.length; await new Promise(r => setTimeout(r, 30)); assert.equal(trace.length, checkpoint, 'current business has priority over background sampling');
-        report(a.session.id, { focused: false }); release();
-        await pendingB; await until(() => ctx.recallPreparation.status(c.session.id)?.state === 'ready');
-        assert.deepEqual(trace, ['hash-a', 'history-a', 'hash-a', 'hash-a', 'hash-a-two', 'history-b', 'hash-b', 'history-c']);
+        try {
+          gate.resolve(); await new Promise(r => setTimeout(r, 30));
+          assert.deepEqual(trace, ['hash-a'], 'a real operation does not promote unrelated preheat on its session');
+          const pendingA = ctx.recallPreparation.wait(a.session.id);
+          await pendingA;
+          assert.deepEqual(trace, ['hash-a', 'history-a'], 'the operation can run its own prerequisite');
+          report(a.session.id, { focused: false });
+        } finally { release(); }
+        await pendingB; await until(() => trace.includes('hash-b'));
+        assert.deepEqual(trace, ['hash-a', 'history-a', 'history-b', 'hash-a', 'hash-a', 'hash-a-two', 'history-c', 'hash-b']);
       } finally { gate.resolve(); ctx.recallHistory.withSnapshot = raw; report(a.session.id, { closed: true }); }
     });
     await check('a registered task with unverifiable native provenance fails before any file read', async () => {

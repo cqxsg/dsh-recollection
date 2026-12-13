@@ -218,7 +218,7 @@ export class MatchingPool {
       while (!this.disposed && this.queue.length) {
         let channel = [...this.channels].find(c => !c.busy && !c.ended && !c.failure);
         if (!channel && this.channels.size >= POOL_LIMITS.workers) break;
-        const priority = (entry: Queued) => entry.timeline.operation?.priority() ?? 4;
+        const priority = (entry: Queued) => entry.timeline.operation?.priority() ?? 1;
         this.queue.sort((a, b) => priority(a) - priority(b) || (a.timeline.operation?.order ?? a.order) - (b.timeline.operation?.order ?? b.order));
         const previous = this.previous?.deref();
         const retained = this.queue.findIndex(entry => entry.timeline === previous && priority(entry) === priority(this.queue[0]!));
