@@ -87,7 +87,7 @@ After a conversation ends, we fork the same session state into two continuations
 
 ### Dataset
 
-The accompanying dataset includes complete conversation histories, compaction records, test questions, scoring rubrics, and paired answers, along with scripts for dataset construction and recall evaluation. The dataset repository is still being organized and will be released later.
+We use the [companion dataset](https://github.com/cqxsg/chat-info-loss-evaluation) to test whether recall helps the model recover earlier agreements and the reasons behind decisions after context compaction. The dataset includes complete conversation histories, compaction records, test questions, scoring rubrics, and paired answers with recall disabled and enabled. It also includes scripts for building the dataset and evaluating recall.
 
 ### Recall effectiveness
 
@@ -102,23 +102,25 @@ The evaluation dataset currently contains 30 test cases, each with 6 rubric item
 
 | Assessment result | Recall disabled | Recall enabled |
 |---|---:|---:|
-| Fully satisfied | 27.2% (49/180) | 84.4% (152/180) |
-| Partially satisfied | 31.1% (56/180) | 8.3% (15/180) |
-| Missing | 2.8% (5/180) | 0.0% (0/180) |
-| Contradicts the history | 38.9% (70/180) | 7.2% (13/180) |
+| Fully satisfied | 26.1% (47/180) | 87.8% (158/180) |
+| Partially satisfied | 28.9% (52/180) | 5.6% (10/180) |
+| Missing | 3.3% (6/180) | 0.0% (0/180) |
+| Contradicts the history | 41.7% (75/180) | 6.7% (12/180) |
 
-With recall enabled, **93.3% of test cases used recall tools**. The mean number of calls per case was **5.1** for `recall_search` and **4.2** for `recall_read`.
+With recall enabled, **96.7% of test cases used recall tools**. The mean number of calls per case was **5.5** for `recall_search` and **4.5** for `recall_read`.
 
 ### Token consumption
 
 | Mean per case | Recall disabled | Recall enabled | Change |
 |---|---:|---:|---:|
-| Input tokens (cache hit) | 757,149.87 | 817,600.00 | +60,450.13 (+7.98%) |
-| Input tokens (cache miss) | 54,754.63 | 70,874.60 | +16,119.97 (+29.44%) |
-| Output tokens | 13,767.33 | 9,721.73 | −4,045.60 (−29.39%) |
-| Terminal calls | 12.93 | 2.13 | −10.80 (−83.51%) |
+| Input tokens (cache hit) | 933,529.60 | 843,938.13 | −89,591.47 (−9.60%) |
+| Input tokens (cache miss) | 74,172.47 | 72,834.50 | −1,337.97 (−1.80%) |
+| Output tokens | 16,247.03 | 10,062.67 | −6,184.37 (−38.06%) |
+| Terminal calls | 16.60 | 2.40 | −14.20 (−85.54%) |
 
 With recall enabled, the model retrieves relevant evidence from historical records, reducing the need to inspect code and rerun experiments. Terminal calls decrease substantially.
+
+Based on [DeepSeek’s official API pricing](https://api-docs.deepseek.com/quick_start/pricing/), enabling recall reduced the average model API cost per case by approximately **17.66%**.
 
 ### Performance
 
