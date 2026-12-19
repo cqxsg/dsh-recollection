@@ -1,17 +1,16 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import { currentInteraction, argumentsHash, nativeCallDelivered, nativeCallSettled, successfulRecallContent } from './identity.js';
+import { currentInteraction, argumentsHash, nativeCallChecks, successfulRecallContent } from './identity.js';
 import { RecallError, parseRequest, type SearchRequest, type ReadRequest, type RecallResult } from '../protocol.js';
 import { CallTimeline } from './deadline.js';
 import { effectiveSpill, pageBudget, verifyOutput } from '../retrieval/output.js';
 import type { RecallConfig } from './config.js';
 import type { Operation, Reservation, RecallBudgetService } from '../state/budget.js';
-import type {} from '../state/budget.js';
 import type {} from './memory.js';
 import type {} from '../state/cursors.js';
 
-export interface BusinessPage { result: RecallResult; query?: string; hasMore?: boolean; }
+export interface BusinessPage { result: RecallResult; query?: string; hasMore?: boolean; pageTokens?: number; }
 interface PageClaim { key: string; exec: ToolExecution; reservation: Reservation; resultSeen: boolean; }
 import { resultGuidance } from './guidance.js';
 export { resultGuidance } from './guidance.js';
@@ -42,7 +41,7 @@ export class RecallCallController {
         claim.resultSeen = true;
         // A successful candidate is still protected until history confirms its
         // delivery. Native batches and PTC may publish that history later.
-        if (result.isError || !successfulRecallContent(result.content)) this.releasePage(claim);
+        if (result.isError || !successfulRecallContent(exec.name, result.content)) this.releasePage(claim);
       }
       // The PTC root drains its dispatch logging before its own final result.
       // Release undelivered children even when their log write failed.
@@ -56,7 +55,8 @@ export class RecallCallController {
     ctx.on('session/event', (session, event) => {
       if (event.type === 'user/message') for (const agent of this.masks.keys()) if (agent.session === session) this.visibility(agent);
       if (event.type === 'tool/result' || event.type === 'tool/ptc-dispatch') {
-        this.releasePages(c => c.exec.agent?.session === session && nativeCallSettled(c.exec, c.reservation.call));
+        const checks = nativeCallChecks(session);
+        this.releasePages(c => c.exec.agent?.session === session && checks.settled(c.reservation.call));
         const agent = this.participants.get(session.id)?.deref(); if (agent) this.visibility(agent);
       }
     });
@@ -103,7 +103,8 @@ export class RecallCallController {
     // Read validates its retained fixed range (and verified anchor recovery)
     // before checking delivery inside its session queue. Preserve that order
     // when only a persisted locator survives a reload.
-    if (kind === 'search' && this.budget.state(reservation.interaction)?.calls.some(c => c.page === page && c.state === 'completed' && nativeCallDelivered(exec, c))) {
+    const checks = nativeCallChecks(exec.agent!.session);
+    if (kind === 'search' && this.budget.state(reservation.interaction)?.calls.some(c => c.page === page && c.state === 'completed' && checks.delivered(c))) {
       throw new RecallError('duplicate_page', `This fixed ${kind} page was already returned successfully.`, true,
         'The submitted cursor identifies the already delivered page.', page);
     }
@@ -193,21 +194,21 @@ export class RecallCallController {
     let result: RecallResult;
     const validationError = reservation.denied ? error : undefined;
     if (reservation.denied) error = reservation.denied;
-    const finalize = (candidate: RecallResult, view: { budget: RecallResult['budget']; allowed_actions: string[] }) =>
-      verifyOutput(resultGuidance({ ...candidate, ...view }), pageBudget(this.config, kind, effectiveSpill(this.ctx, exec)));
+    const finalize = (candidate: RecallResult, view: { budget: RecallResult['budget']; allowed_actions: string[] }, fixedTokens?: number) =>
+      verifyOutput(resultGuidance({ ...candidate, ...view }), pageBudget(timeline.config, kind, effectiveSpill(this.ctx, exec), fixedTokens));
     const canContinue = (candidate: RecallResult) => (id: string) =>
       id === query && kind === 'search' && !!candidate.nextCursor
       || (this.options.canContinue?.(exec.agent!, id, id === query && candidate.status === 'ok' ? operation.page : undefined) ?? true);
     if (!error) {
       let validated = false;
       try {
-        pageBudget(this.config, kind, effectiveSpill(this.ctx, exec));
+        pageBudget(timeline.config, kind, effectiveSpill(this.ctx, exec));
         const page = await this.options.execute(request!, exec, reservation, timeline);
         timeline.check(); query = page.query;
         return await this.budget.completeWithResult(reservation,
           { success: true, ...(query ? { query } : {}), hasMore: page.hasMore ?? false }, view => {
             timeline.check();
-            const output = finalize(page.result, view); validated = true; return output;
+            const output = finalize(page.result, view, page.pageTokens); validated = true; return output;
           }, canContinue(page.result));
       } catch (caught) {
         // Once validated, a failure may be an uncertain durable write. Never
@@ -235,9 +236,8 @@ export class RecallCallController {
   private invalidKey(kind: string, error: RecallError, request: SearchRequest | ReadRequest | undefined, raw: unknown): string {
     if (error.invalidIdentity) return `${kind}:${error.code}:${error.invalidIdentity}`;
     if (error.code === 'invalid_arguments') {
-      // Zod's issue path and cause, not unrelated valid parameters or JSON key order.
-      const schema = kind === 'search' ? (raw as any)?.action : (raw as any)?.action;
-      return `${kind}:${schema}:invalid:${error.message}`;
+      const action = (raw as { action?: unknown } | null)?.action;
+      return `${kind}:${action}:invalid:${error.message}`;
     }
     return `${kind}:${error.code}:${error.recovery ?? ''}:${request?.action === 'next' ? argumentsHash(request.cursor) : request?.action === 'read' ? argumentsHash(request.ref) : ''}:${error.code === 'duplicate_query' ? error.message : ''}`;
   }

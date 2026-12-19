@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { loadLayeredEnv } from '@deepseek-ai/dsh-app-boot';
 import { runProfile } from '@deepseek-ai/dsh/profile-boot';
+import { waitForRecallPlugin } from '../../../support/wait-for-recall.mjs';
 import { currentInteraction } from '../../../lib/index.js';
 import { recallHarness } from '../../../support/fixtures/recall-harness.mjs';
 import { human, recovery } from '../../../support/fixtures/scripted-model.mjs';
@@ -13,8 +14,7 @@ const timer = setTimeout(() => process.exit(1), 55000);
 let runtime;
 try {
   runtime = await runProfile({ environment: loadLayeredEnv('reference-recovery', process.cwd()), profile: 'web', patchFiles: [process.argv[2]], args: ['--host', '127.0.0.1', '--port', '0', '--no-open'] });
-  // Web startup can finish while this plugin is still loading its persistent state.
-  await [...runtime.ctx.loader.entries()].find(entry => entry.options.id === 'recall')?.fiber.await();
+  await waitForRecallPlugin(runtime.ctx);
   const ctx = runtime.ctx, [mode, phase] = process.argv[3].split(':'), id = `reference-page-${phase}`, callId = `reference-${phase}-interrupted`;
   const path = join(process.env.DSH_HOME, '..', `checkpoint-${phase}.json`), h = recallHarness(ctx);
   await h.ready();

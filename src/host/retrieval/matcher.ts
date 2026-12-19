@@ -4,6 +4,7 @@ import { commandInputPath } from '../history/user-content.js';
 import { RecallError, type SearchTerms } from '../protocol.js';
 import type { CallTimeline } from '../runtime/deadline.js';
 import { argumentsHash } from '../runtime/identity.js';
+import { canonicalPatterns } from './references.js';
 import { MatchingPool, verifiedWorker, scalarSafe, type MatchUnit, type WorkerManifest } from './worker.js';
 export const RG_VERSION = '15.2.0';
 export interface TextSegment { path: string; start: number; end: number; }
@@ -11,25 +12,42 @@ export interface RecordDocument { body: string; segments: TextSegment[]; metadat
 export interface MatchSpan { field: 'body' | 'metadata'; start: number; end: number; byteStart: number; byteEnd: number; locations: { path: string; start: number; end: number }[]; }
 export interface RecordMatch { recordId: string; spans: MatchSpan[]; }
 
+/** Count the same UTF-16 fields used by the matcher. Sizing needs neither
+ * concatenated text nor source locations, including for a rejected batch member. */
+function visitRecordFields(record: CanonicalRecord, document?: RecordDocument): number {
+  let size = 0;
+  const body = (text: string, path: string, field: string) => {
+    size += text.length;
+    if (!document) return;
+    const start = document.body.length;
+    document.body += text;
+    document.segments.push({ path: field === 'text' && path === commandInputPath ? path : `${path}.${field}`, start, end: document.body.length });
+  };
+  const strings = (value: unknown, path: string) => {
+    if (typeof value === 'string') {
+      size += value.length;
+      document?.metadata.push({ path, text: value });
+    } else if (value && typeof value === 'object') {
+      for (const [key, child] of Object.entries(value)) strings(child, document ? `${path}.${key}` : '');
+    }
+  };
+  for (const { path, content } of record.blocks) {
+    if (content.type === 'text') body(content.text, path, 'text');
+    else if (content.type === 'tool-call') { body(content.name, path, 'name'); body(content.arguments, path, 'arguments'); }
+    else strings(content.attachment, document ? `${path}.attachment` : '');
+  }
+  return size;
+}
+export const recordDocumentLength = (record: CanonicalRecord) => visitRecordFields(record);
+
 /** Concatenate real text blocks without inserted headers; metadata is searched separately. */
 export function recordDocument(record: CanonicalRecord): RecordDocument {
-  let body = '';
-  const segments: TextSegment[] = [], metadata: RecordDocument['metadata'] = [];
-  const add = (path: string, text: string) => { const start = body.length; body += text; segments.push({ path, start, end: body.length }); };
-  const strings = (value: unknown, path: string) => {
-    if (typeof value === 'string') metadata.push({ path, text: value });
-    else if (value && typeof value === 'object') for (const [key, child] of Object.entries(value)) strings(child, `${path}.${key}`);
-  };
-  for (const block of record.blocks) {
-    if (block.content.type === 'text') add(block.path === commandInputPath ? block.path : `${block.path}.text`, block.content.text);
-    else if (block.content.type === 'tool-call') { add(`${block.path}.name`, block.content.name); add(`${block.path}.arguments`, block.content.arguments); }
-    else strings(block.content.attachment, `${block.path}.attachment`);
-  }
-  return { body, segments, metadata };
+  const document: RecordDocument = { body: '', segments: [], metadata: [] };
+  visitRecordFields(record, document);
+  return document;
 }
 
-
-/** The sole production matcher. Each record/body and metadata field stays independent. */
+/** Match each record body and each metadata field independently. */
 export class NativeMatcher {
   readonly children = new Set<number>();
   info: { version: string; executable: string; sha256: string; build: string } | undefined;
@@ -94,7 +112,7 @@ export class NativeMatcher {
     try { return await this.scanUnchecked(text, terms, timeline, unit); }
     catch (error) {
       if (!(error instanceof RecallError) || error.code !== 'invalid_pattern') throw error;
-      const patterns = [...new Set(terms.patterns)].sort();
+      const patterns = canonicalPatterns(terms.patterns);
       // Diagnose only failed compilations. Isolating the offending condition
       // keeps OR ordering and unrelated valid patterns out of its identity.
       if (patterns.length > 1) for (const pattern of patterns) {

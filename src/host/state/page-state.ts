@@ -15,19 +15,28 @@ export class RecallPageState extends Service {
   private pages = new PageRegistry(randomUUID(), () => performance.now(), randomUUID);
   private state: 'disabled' | 'unavailable' | 'available' | 'failed';
   private reason: string | null;
-  constructor(ctx: Context, readonly enabled: boolean) {
+  private prewarm: boolean;
+  constructor(ctx: Context, enabled: boolean) {
     super(ctx, 'recallPages');
-    this.state = enabled ? 'unavailable' : 'disabled';
-    this.reason = enabled ? 'Page Remote is not connected.' : null;
+    this.prewarm = enabled;
+    this.state = 'unavailable';
+    this.reason = 'Page Remote is not connected.';
     ctx.effect(() => () => this.pages.clear());
   }
+  get enabled() { return this.prewarm; }
+  setEnabled(enabled: boolean) {
+    if (this.prewarm === enabled) return;
+    this.prewarm = enabled;
+    if (enabled) for (const page of this.pages.snapshot()) {
+      if (page.phase === 'open' && page.view) this.ctx.emit('recall/view-accepted', page.view, true);
+    }
+  }
   get status() {
-    return { ...BASELINE, recallAvailable: !!this.ctx.get('recallTools'), pageReportsAvailable: this.state === 'available',
-      prewarm: { enabled: this.enabled, state: this.state, reason: this.reason } };
+    return { ...BASELINE, recallAvailable: !!this.ctx.get('recallTools'), pageReportsAvailable: this.enabled && this.state === 'available',
+      prewarm: { enabled: this.enabled, state: this.enabled ? this.state : 'disabled', reason: this.enabled ? this.reason : null } };
   }
   failed(error: unknown) { this.state = 'failed'; this.reason = error instanceof Error ? error.message : String(error); }
   connect(): () => void {
-    if (!this.enabled) throw new Error('Page prewarming is disabled.');
     const pages = this.pages = new PageRegistry(randomUUID(), () => performance.now(), randomUUID);
     this.state = 'available'; this.reason = null;
     const timer = setInterval(() => pages.expire(), 5000);
@@ -42,10 +51,10 @@ export class RecallPageState extends Service {
     this.requireAvailable();
     const previous = this.pages.snapshot().find(page => page.pageId === report.pageId);
     const receipt = this.pages.report(report, owner);
-    if (receipt.accepted) this.ctx.emit('recall/view-accepted', { ...report.view },
+    if (this.enabled && receipt.accepted) this.ctx.emit('recall/view-accepted', { ...report.view },
       previous?.phase !== 'open' || previous.view?.sessionId !== report.view.sessionId
       || !previous.view?.conversationVisible || previous.view.selection !== 'selected');
     return receipt;
   }
-  snapshot() { return this.pages.snapshot(); }
+  snapshot() { return this.enabled ? this.pages.snapshot() : []; }
 }

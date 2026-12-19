@@ -149,6 +149,26 @@ export async function verifyLedger(ctx) {
       } finally { release.resolve(); await gate(); await notice(); }
     });
 
+    await check('diagnostics and search share an interaction key but only search spends the product budget', async () => {
+      const input = human('one interaction across both ledgers');
+      model.replies.push({ calls: ['diagnostic-before'] },
+        { calls: [{ id: 'product-search', name: 'recall_search', args: { action: 'search', mode: 'literal', patterns: ['needle'] } }] },
+        { calls: ['diagnostic-after'] }, {});
+      agent.followup(input);
+      await agent.whenIdle();
+      assert.equal(model.replies.length, 0);
+      const diagnostic = recordFor(ctx, agent.id).at(-1);
+      const business = ctx.recallBudget.state(currentInteraction(agent.session));
+      const key = JSON.stringify([agent.id, input.id]);
+      assert.equal(interactionKey(diagnostic), key);
+      assert.equal(interactionKey(business), key);
+      assert.deepEqual(diagnostic.calls.map(c => c.callId), ['diagnostic-before', 'diagnostic-after']);
+      assert.deepEqual(business.calls.map(c => c.callId), ['product-search']);
+      assert.ok([...diagnostic.calls, ...business.calls].every(c => c.state === 'completed'));
+      assert.equal(business.shared, business.limits.shared - 1);
+      assert.equal(business.searches, business.limits.searches - 1);
+    });
+
     await check('reservation write failure leaves native memory unchanged and prevents the history action', async () => {
       let fail = true;
       await interceptLedgerWrites(ctx, async (value, next) => {
@@ -206,6 +226,7 @@ export async function verifyLedger(ctx) {
 
     await check('plugin reload preserves original records; another domain with the same key stays isolated', async () => {
       const before = ctx.recallLedger.records();
+      const budgets = ctx.recallBudget.records();
       const neighborSpec = defineDomain({ name: 'recall_validation_neighbor', version: 1, tables: { interactions: domainTable(z.string()) } });
       const neighbor = await ctx.storageDomain.open(neighborSpec);
       const key = interactionKey(before[0]);
@@ -213,6 +234,7 @@ export async function verifyLedger(ctx) {
       await [...ctx.loader.entries()].find(e => e.options.id === 'recall').fiber.restart();
       await waitForDiagnostics(ctx);
       assert.deepEqual(ctx.recallLedger.records(), before);
+      assert.deepEqual(ctx.recallBudget.records(), budgets);
       failed(await invoke(ctx, agent, 'ordinary'), 'RECALL_CALL_REPLAY');
       const reopened = await ctx.storageDomain.open(neighborSpec);
       assert.equal(reopened.table('interactions').get(key), 'neighbor'); await reopened.close();

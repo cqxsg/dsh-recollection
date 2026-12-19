@@ -14,6 +14,28 @@ test('Host cache configuration has a bounded default and rejects invalid sizes',
   for (const cacheMiB of [0, -1, 1.5, 1025, Infinity, '512']) assert.throws(() => loadRecallConfig({ cacheMiB }));
 });
 
+test('shrinking a cache trims idle sessions and lets pinned batches finish before reclaim', () => {
+  const budget = new RecallMemoryBudget({ limitBytes: 8000 }), evicted = [];
+  const active = budget.hold('active', 'query', () => evicted.push('active'));
+  const done = budget.pin('active'), nested = budget.pin('active');
+  active.add(3000);
+  budget.hold('idle', 'query', () => evicted.push('idle')).add(2000);
+  budget.limitBytes = 1800;
+  assert.deepEqual(evicted, ['idle']);
+  failure(() => budget.hold('new', 'query', () => {}));
+  active.add(100);
+  done();
+  assert.equal(active.disposed, false);
+  nested();
+  assert.deepEqual(evicted, ['idle', 'active']);
+  assert.equal(budget.stats().usedBytes, 0);
+  const again = budget.hold('active', 'query', () => {});
+  failure(() => again.add(3000));
+  budget.limitBytes = 6000;
+  again.add(3000);
+  budget.close();
+});
+
 test('shared canonical body remains charged until every independent holder releases it', () => {
   const b = new RecallMemoryBudget(), body = record('a'.repeat(10000));
   const prep = b.hold('a', 'preparation', () => {}), query = b.hold('a', 'query', () => {}), read = b.hold('a', 'read.files', () => {});

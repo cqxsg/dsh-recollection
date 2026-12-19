@@ -1,6 +1,7 @@
 import { projectRoot } from '../../support/paths.mjs';
 import { cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { preProcessFile } from 'typescript';
 import { WorkspaceTypertGenerator, writePackageArtifacts } from '@deepseek-ai/dsh-typert-generator';
 
 const root = projectRoot;
@@ -69,10 +70,16 @@ await writeFile(join(workspace, 'tsconfig.host.json'), JSON.stringify({
 }));
 const artifacts = new WorkspaceTypertGenerator(workspace).generate([manifest.name], ['host']);
 if (artifacts.length !== 1 || !artifacts[0].remote) throw new Error('Expected one generated Host and Remote contract.');
-// rc.4 emits Zod imports with a fixed package name in both public contracts.
-for (const output of [artifacts[0], artifacts[0].remote]) {
-  for (const field of ['js', 'dts']) {
+// A generator format change must not silently bind either contract to the host's Zod.
+for (const [name, output] of [['host', artifacts[0]], ['remote-client', artifacts[0].remote]]) {
+  for (const [field, extension] of [['js', 'js'], ['dts', 'd.ts']]) {
     output[field] = output[field].replaceAll("from 'zod'", "from 'dsh-recollection-zod'");
+    const { importedFiles } = preProcessFile(output[field], true, true);
+    for (const { fileName } of importedFiles) {
+      if (fileName === 'zod' || fileName.startsWith('zod/')) {
+        throw new Error(`Generated typert.${name}.${extension} imports '${fileName}' directly. Expected dsh-recollection-zod.`);
+      }
+    }
   }
 }
 writePackageArtifacts(root, artifacts);

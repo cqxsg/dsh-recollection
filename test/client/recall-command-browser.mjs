@@ -152,7 +152,7 @@ export async function verifyRecallCommandBrowser(ctx, base) {
         assert.equal(inputs(a).length, count); assert.equal(evidence.requests.length, requests);
         await page.screenshot({ path: join(output, 'command-error.png'), fullPage: true });
       } finally { restore(); restore = undefined; }
-      // No assertion about draft retention: that optimization is deferred.
+      // This case leaves draft retention unspecified.
       await composer(page).fill('');
     });
     await check('composer explicitly refuses new attachments without silently executing recall', async () => {
@@ -164,7 +164,7 @@ export async function verifyRecallCommandBrowser(ctx, base) {
       await until(async () => /不接受附件|does not accept attachments/.test(await page.locator('body').innerText()), 'explicit unsupported attachment notice');
       assert.equal(commands(a).length, count); assert.equal(evidence.requests.length, requests);
       await page.screenshot({ path: join(output, 'command-attachment-refusal.png'), fullPage: true });
-      // A new isolated page avoids coupling subsequent cases to deferred draft UX.
+      // A fresh page keeps any retained draft out of subsequent cases.
     });
     const active = await open(a); await page.close();
     await check('running request stays with A after switching to B and steering keeps its original budget', async () => {
@@ -216,7 +216,7 @@ export async function verifyRecallCommandBrowser(ctx, base) {
       await Promise.all([finish(a, ca), finish(b, cb)]);
       assert.match(toolValue(a, 'two-a').items[0].content, /original A/); assert.match(toolValue(b, 'two-b').items[0].content, /original B/);
     });
-    const entry = [...ctx.loader.entries()].find(e => e.options.id === 'recall'), config = entry.fiber.config;
+    const entry = [...ctx.loader.entries()].find(e => e.options.id === 'recall'), config = entry.options.config;
     async function enabled(value) { entry.fiber.update({ ...config, enabled: value }, true); await entry.fiber.await(); await until(() => Boolean(ctx.commands.find(a, 'recall')) === value, 'Host command lifecycle'); }
     async function menu(page, present) {
       await page.bringToFront();

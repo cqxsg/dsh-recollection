@@ -118,6 +118,45 @@ export async function verifySearch(ctx) {
       page = await drive(agent, search(['no such text']), human('zero'));
       assert.equal(page.totalHits, 0); assert.equal(page.scanComplete, true); assert.equal(page.nextCursor, undefined); assert.equal(page.budget.query_pages_remaining, 0);
     });
+    for (const mode of ['literal', 'regex']) await check(`${mode} overlapping OR terms agree across fresh, cached and resumed scans`, async () => {
+      const { agent } = await seeded(`search-or-${mode}`, f => {
+        for (let i = 0; i < 5; i++) f.user([text('a'.repeat(4000))]);
+      });
+      const reversed = search(['aa', 'a', 'aa'], { mode }), sorted = search(['a', 'aa'], { mode });
+      const match = engine.matcher.match.bind(engine.matcher);
+      let scans = 0, interrupt = false;
+      const undo = replace(engine.matcher, 'match', async (...args) => {
+        if (++scans === 3 && interrupt) throw new RecallError('business_deadline', 'Interrupt after the first batch.');
+        return match(...args);
+      });
+      try {
+        const first = await drive(agent, reversed, human('fresh'));
+        assert.equal(first.totalHits, 5); assert.ok(first.nextCursor); assert.equal(scans, 5);
+        assert.equal(first.items[0].undisplayedMatches, 4000 - first.items[0].content.length);
+        const id = state(agent).queries[0].id;
+        assert.equal((await drive(agent, next(first.nextCursor))).status, 'ok');
+        assert.equal(state(agent).queries[0].free, 1);
+        assert.equal((await drive(agent, sorted)).code, 'duplicate_query');
+        const row = state(agent);
+        assert.deepEqual(row.queries.map(q => [q.id, q.free]), [[id, 1]]);
+        assert.notEqual(row.calls[0].argsHash, row.calls.at(-1).argsHash, 'the ledger retains distinct raw arguments');
+
+        const samePage = page => {
+          assert.equal(page.status, 'ok'); assert.equal(page.totalHits, first.totalHits);
+          assert.deepEqual(page.items, first.items); assert.equal(state(agent).calls.at(-1).query, id);
+        };
+        scans = 0;
+        samePage(await drive(agent, sorted, human('cached'))); assert.equal(scans, 0);
+        engine.clear();
+        samePage(await drive(agent, sorted, human('fresh reordered'))); assert.equal(scans, 5);
+        engine.clear(); scans = 0; interrupt = true;
+        assert.equal((await drive(agent, reversed, human('interrupt'))).status, 'incomplete');
+        assert.equal(engine.stats().find(q => q.id === id).scanned, 2);
+        scans = 0; interrupt = false;
+        samePage(await drive(agent, sorted)); assert.equal(scans, 3);
+        assert.equal(state(agent).searches, 4);
+      } finally { undo(); }
+    });
     await check('literal case sensitivity and regex inline flags agree with query identity', async () => {
       const { agent } = await seeded('search-case-modes', f => {
         for (const value of ['CASE-PROBE-aa', 'CASE-PROBE-AA', 'case-probe-aa']) f.user([text(value)]);

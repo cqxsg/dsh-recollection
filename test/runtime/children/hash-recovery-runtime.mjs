@@ -4,13 +4,13 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { loadLayeredEnv } from '@deepseek-ai/dsh-app-boot';
 import { runProfile } from '@deepseek-ai/dsh/profile-boot';
+import { waitForRecallPlugin } from '../../../support/wait-for-recall.mjs';
 import { RecallHashLedger, loadRecallConfig, hashKey, HASH_CHUNK_BYTES, HASH_SLICE_MS } from '../../../lib/index.js';
 
 const timer = setTimeout(() => process.exit(1), 40000); let runtime;
 try {
   runtime = await runProfile({ environment: loadLayeredEnv('recall-hash-recovery', process.cwd()), profile: 'web', patchFiles: [process.argv[2]], args: ['--host', '127.0.0.1', '--port', '0', '--no-open'] });
-  // Web startup can finish while this plugin is still loading its persistent state.
-  await [...runtime.ctx.loader.entries()].find(entry => entry.options.id === 'recall')?.fiber.await();
+  await waitForRecallPlugin(runtime.ctx);
   const ctx = runtime.ctx, [mode, phase] = process.argv[3].split(':'), id = `hash-${phase}`;
   const path = join(process.cwd(), `${id}.bin`), bytes = Buffer.alloc(HASH_CHUNK_BYTES * 2 + 3, 18);
   const source = { sessionId: id, seq: 0, messageId: id, block: 0, selector: 'p0:0', fingerprint: 'source', referenceText: `@${path}`, path, recordedAt: 1234 }, key = hashKey(source);

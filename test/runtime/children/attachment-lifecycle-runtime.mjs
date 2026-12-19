@@ -3,6 +3,7 @@ import { readFile, writeFile, stat, utimes, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadLayeredEnv } from '@deepseek-ai/dsh-app-boot';
 import { runProfile } from '@deepseek-ai/dsh/profile-boot';
+import { waitForRecallPlugin } from '../../../support/wait-for-recall.mjs';
 import { formatSpillNotice } from '@deepseek-ai/dsh-spill-policy/notice';
 import { currentInteraction } from '../../../lib/index.js';
 import { recallHarness } from '../../../support/fixtures/recall-harness.mjs';
@@ -17,8 +18,7 @@ const id = 'attachment-lifecycle', pendingId = 'attachment-live-pending';
 let runtime;
 try {
   runtime = await runProfile({ environment: loadLayeredEnv('attachment-lifecycle', process.cwd()), profile: 'web', patchFiles: [process.argv[2]], args: ['--host', '127.0.0.1', '--port', '0', '--no-open'] });
-  // Web startup can finish while this plugin is still loading its persistent state.
-  await [...runtime.ctx.loader.entries()].find(entry => entry.options.id === 'recall')?.fiber.await();
+  await waitForRecallPlugin(runtime.ctx);
   const ctx = runtime.ctx, mode = process.argv[3], h = recallHarness(ctx), root = join(process.env.DSH_HOME, '..');
   await h.ready();
   const seed = async (sessionId, content, spill) => {

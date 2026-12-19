@@ -1,7 +1,7 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
 import { HarnessError } from '@deepseek-ai/dsh-llm';
 import { performance } from 'node:perf_hooks';
-import { isReplacementSurfaceEvent, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session';
+import { isAppendSurfaceEvent, isReplacementSurfaceEvent, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session';
 import type { ViewState } from '../../shared/view-protocol.js';
 import { snapshotPrefix, type HistorySnapshot } from './history.js';
 import { fingerprintHistory, HistoryRecordCache, type CanonicalRecord, type PreparedRecordBatch, type RecordBatchOptions } from './records.js';
@@ -54,11 +54,13 @@ export interface PreparationTimings {
 }
 /** Trusted Host configuration, not a Remote or model argument. */
 export interface PreparationOptions {
+  readonly compatibilityMode?: () => boolean;
   readonly maxBufferedEvents?: number;
   readonly batch?: Omit<RecordBatchOptions, 'selection'>;
 }
 interface Waiter {
   demand: number;
+  fullHistory: boolean;
   resolve(value: PreparedSession): void;
   reject(reason: unknown): void;
   detach(): void;
@@ -71,6 +73,7 @@ interface Task {
   readonly entry: Entry;
   waiters: number;
   demand: number | undefined;
+  fullHistory?: boolean;
   minimum: number;
   unpin?: (() => void) | undefined;
   draining?: Promise<void>;
@@ -94,9 +97,10 @@ interface Entry {
   changeSeq: number;
   demand: number;
   satisfied: number;
-  target: { cursor: number; demand: number } | undefined;
+  targetCursor: number | undefined;
   seal: Seal | undefined;
   prepared: PreparedSession | undefined;
+  preparedFullHistory?: boolean;
   waiters: Set<Waiter>;
   batches: number;
   observations: number;
@@ -106,7 +110,8 @@ interface Entry {
   timings: PreparationTimings;
   memory: MemoryHolder | undefined;
 }
-const affectsRange = (event: SessionEvent) => isReplacementSurfaceEvent(event) || (event.type as string) === 'image/offload';
+const affectsRange = (event: SessionEvent, fullHistory: boolean) => isReplacementSurfaceEvent(event)
+  || (event.type as string) === 'image/offload' || (fullHistory && isAppendSurfaceEvent(event) && event.type !== 'system/message');
 const errorCode = (error: unknown) => error instanceof HarnessError ? error.code : error instanceof Error ? error.name : 'preparation-failed';
 
 /** Borrow a prefix only for this callback; all access still checks the native lease. */
@@ -116,8 +121,9 @@ function prefix(snapshot: HistorySnapshot, cursor: number): HistorySnapshot {
 }
 
 /**
- * One merged task per session. Strict priorities are reconsidered after each batch.
- * Native subscriptions precede every observation; no snapshot survives a batch.
+ * History requests merge by session and hash tasks by key. Each business
+ * operation has its own ticket. Priorities are reconsidered between batches.
+ * Native subscriptions precede observation. Each batch releases its snapshot.
  */
 export class RecallPreparationService extends Service {
   static inject = ['recallPages', 'recallMemory', 'recallHistory', 'sessions', 'agents'];
@@ -139,15 +145,18 @@ export class RecallPreparationService extends Service {
   private closed = false;
   private readonly memory: RecallMemoryBudget | undefined;
   private readonly entryBytes: number;
+  private readonly compatibilityMode: () => boolean;
 
   constructor(ctx: Context, options: PreparationOptions = {}) {
     super(ctx, 'recallPreparation');
+    this.compatibilityMode = options.compatibilityMode ?? (() => false);
     this.maxBufferedEvents = options.maxBufferedEvents ?? 1024;
     this.memory = ctx.get('recallMemory')?.budget;
     this.entryBytes = 1024 + this.maxBufferedEvents * 24;
     if (!Number.isSafeInteger(this.maxBufferedEvents) || this.maxBufferedEvents < 1) throw new TypeError('maxBufferedEvents must be a positive safe integer');
-    // Target 1 MiB of UTF-16 text per batch; an oversized whole record is alone.
-    // Keep the 16 ms extraction slice and a complete strong proof per lease.
+    // The default text target is 1 MiB of UTF-16. Check size and time between
+    // records so even an oversized first record is published whole. Each
+    // lease still requires a full proof of the fixed prefix.
     this.batch = { maxRecords: 256, maxTextChars: 524_288, ...options.batch };
     ctx.on('session/event', (session, event) => this.append(session, event));
     ctx.on('session/created', session => this.instanceChanged(session));
@@ -166,12 +175,11 @@ export class RecallPreparationService extends Service {
       for (const entry of this.entries.values()) {
         entry.abort.abort(error); entry.epoch++;
         this.rejectWaiters(entry, error); entry.cache.dispose(); entry.buffer.clear();
-        entry.prepared = undefined; entry.target = undefined; entry.seal = undefined; entry.instance = undefined;
+        entry.prepared = undefined; entry.targetCursor = undefined; entry.seal = undefined; entry.instance = undefined;
         if (entry !== this.active) entry.task?.unpin?.();
         entry.task = undefined; entry.memory?.dispose();
       }
       this.scheduler.clear();
-      // withSnapshot drains the provider and callback, including a late lease.
       await this.running;
       await Promise.all(this.drains);
       await this.hashing;
@@ -197,7 +205,7 @@ export class RecallPreparationService extends Service {
       memory?.resize(this.entryBytes);
       cacheMemory = this.memory?.hold(id, 'prepared-records', evict);
       entry = { id, cache: new HistoryRecordCache(cacheMemory), memory, epoch: 0, abort: new AbortController(), state: 'queued', instance: undefined,
-        cursor: null, buffer: new Set(), rescanAt: -1, changeSeq: -1, demand: 1, satisfied: 0, target: undefined,
+        cursor: null, buffer: new Set(), rescanAt: -1, changeSeq: -1, demand: 1, satisfied: 0, targetCursor: undefined,
         seal: undefined, prepared: undefined, waiters: new Set(), batches: 0, observations: 0, error: undefined,
         task: undefined, preemptions: 0, timings: { observationMs: 0, verificationMs: 0, classificationMs: 0, metadataMs: 0, extractionMs: 0, maxBatchMs: 0 } };
       this.entries.set(id, entry);
@@ -212,7 +220,7 @@ export class RecallPreparationService extends Service {
     entry.epoch++; entry.abort.abort(new RecallPreparationError('recall/preparation-expired', 'Inactive preparation was evicted'));
     if (entry.task) { this.scheduler.finish(entry.task); entry.task.unpin?.(); }
     entry.task = undefined; entry.cache.dispose(); entry.buffer.clear();
-    entry.prepared = undefined; entry.target = undefined; entry.seal = undefined; entry.instance = undefined;
+    entry.prepared = undefined; entry.targetCursor = undefined; entry.seal = undefined; entry.instance = undefined;
     entry.memory?.dispose(); this.entries.delete(entry.id);
   }
   private forgetPrepared(entry: Entry): void {
@@ -225,7 +233,8 @@ export class RecallPreparationService extends Service {
     let entry: Entry;
     try { entry = this.entry(id); }
     catch (error) { if ((error as { code?: string })?.code === 'cache_resource_limit') return; throw error; }
-    if (revalidate && (entry.state === 'ready' || entry.state === 'failed')) {
+    const modeChanged = entry.state === 'ready' && entry.preparedFullHistory !== this.compatibilityMode();
+    if (modeChanged || (revalidate && (entry.state === 'ready' || entry.state === 'failed'))) {
       entry.demand++; entry.state = 'queued'; entry.error = undefined;
     }
     if (entry.state !== 'ready' && entry.state !== 'failed') this.enqueue(entry);
@@ -236,7 +245,7 @@ export class RecallPreparationService extends Service {
    * a ready/failed entry revalidates its source. Cancellation removes one waiter,
    * never the shared preparation. Joining a task waits for its fixed demand cut.
    */
-  wait(id: SessionId, signal?: AbortSignal): Promise<PreparedSession> {
+  wait(id: SessionId, signal?: AbortSignal, fullHistory = this.compatibilityMode()): Promise<PreparedSession> {
     try { signal?.throwIfAborted(); } catch (error) { return Promise.reject(error); }
     let entry: Entry;
     let unpin: (() => void) | undefined;
@@ -249,7 +258,7 @@ export class RecallPreparationService extends Service {
         if (!entry.waiters.size) this.yieldWarmup();
         reject(signal!.reason);
       };
-      const waiter: Waiter = { demand: entry.demand, resolve, reject, detach: () => { signal?.removeEventListener('abort', cancel); unpin?.(); } };
+      const waiter: Waiter = { demand: entry.demand, fullHistory, resolve, reject, detach: () => { signal?.removeEventListener('abort', cancel); unpin?.(); } };
       entry.waiters.add(waiter);
       signal?.addEventListener('abort', cancel, { once: true });
     });
@@ -267,7 +276,7 @@ export class RecallPreparationService extends Service {
   status(id: SessionId): PreparationStatus | undefined {
     const entry = this.entries.get(id);
     const level = entry?.task && this.scheduler.priority(entry.task);
-    return entry && Object.freeze({ sessionId: id, state: entry.state, cursor: entry.cursor, targetCursor: entry.target?.cursor ?? null,
+    return entry && Object.freeze({ sessionId: id, state: entry.state, cursor: entry.cursor, targetCursor: entry.targetCursor ?? null,
       preparedCursor: entry.prepared?.cursor ?? null, waiters: entry.waiters.size, bufferedEvents: entry.buffer.size,
       records: entry.cache.stats().records, batches: entry.batches, observations: entry.observations, error: entry.error === undefined ? null : errorCode(entry.error),
       priority: level === undefined ? null : level === 1 ? 'waiting' : level === 4 ? 'background' : 'current',
@@ -293,11 +302,11 @@ export class RecallPreparationService extends Service {
     if (entry.task) this.scheduler.finish(entry.task);
     if (entry !== this.active) entry.task?.unpin?.();
     entry.task = undefined;
-    entry.cache.clear(); entry.seal = undefined; this.forgetPrepared(entry); entry.target = undefined;
+    entry.cache.clear(); entry.seal = undefined; this.forgetPrepared(entry); entry.targetCursor = undefined;
     entry.instance = undefined; entry.cursor = null; entry.buffer.clear(); entry.rescanAt = -1; entry.changeSeq = -1;
     entry.demand++; entry.error = undefined; entry.state = 'queued';
     this.rejectWaiters(entry, error);
-    this.enqueue(entry);
+    if (this.ctx.recallPages.enabled) this.enqueue(entry);
   }
 
   private changed(entry: Entry, seq: number): void {
@@ -317,8 +326,9 @@ export class RecallPreparationService extends Service {
     if (previous && previous !== session) this.instanceChanged(session);
     entry.instance = new WeakRef(session);
     if (entry.cursor !== null && event.seq <= entry.cursor) return;
+    if (!this.ctx.recallPages.enabled && !entry.task) return;
     if (entry.cursor !== null && event.seq !== entry.cursor + 1) this.rescan(entry, event.seq);
-    if (affectsRange(event)) this.changed(entry, event.seq);
+    if (affectsRange(event, this.compatibilityMode() || !!entry.task?.fullHistory)) this.changed(entry, event.seq);
     entry.cursor = event.seq;
     if (entry.state !== 'ready') {
       if (entry.buffer.size >= this.maxBufferedEvents) { entry.buffer.clear(); this.rescan(entry, event.seq); }
@@ -404,9 +414,11 @@ export class RecallPreparationService extends Service {
     const entry = task.entry, epoch = entry.epoch, pause = new AbortController();
     const signal = AbortSignal.any([entry.abort.signal, pause.signal]);
     if (task.demand === undefined) { task.demand = entry.demand; task.minimum = entry.rescanAt; }
+    // A toggle must not change the selection midway through a multi-batch cut.
+    const fullHistory = task.fullHistory ??= entry.waiters.values().next().value?.fullHistory ?? this.compatibilityMode();
     const demand = task.demand, minimum = task.minimum;
     const started = performance.now();
-    const trace = performanceDiagnostics()?.begin('preparation.batch', { sessionId: entry.id, demand, targetCursor: entry.target?.cursor ?? null });
+    const trace = performanceDiagnostics()?.begin('preparation.batch', { sessionId: entry.id, demand, targetCursor: entry.targetCursor ?? null });
     const acquisition = performanceDiagnostics()?.begin('preparation.acquire', { sessionId: entry.id });
     entry.state = 'preparing';
     try {
@@ -424,26 +436,26 @@ export class RecallPreparationService extends Service {
         if (snapshot.cursor < minimum) throw new RecallPreparationError('recall/preparation-stale-source', 'Native observation is behind already committed notifications');
         // A digest verifies even an uncached source, truncation or a rewritten
         // prefix. This also guards cold reads across persistence revisions.
-        const cut = prefix(snapshot, entry.target?.cursor ?? snapshot.cursor);
+        const cut = prefix(snapshot, entry.targetCursor ?? snapshot.cursor);
         if (entry.seal) {
           const fingerprint = await fingerprintHistory(entry.seal.cursor === cut.cursor ? cut : prefix(snapshot, entry.seal.cursor), scope);
           scope.throwIfAborted();
           if (fingerprint !== entry.seal.fingerprint) throw new RecallPreparationError('recall/preparation-source-changed', 'Verified native history prefix changed');
         }
-        if (!entry.target) {
-          entry.target = { cursor: snapshot.cursor, demand };
+        if (entry.targetCursor === undefined) {
+          entry.targetCursor = snapshot.cursor;
           const fingerprint = await fingerprintHistory(cut, scope);
           scope.throwIfAborted();
           entry.seal = { cursor: snapshot.cursor, fingerprint };
         }
-        // A new snapshot may reveal a tail whose notification was lost. Only
-        // real replacements/offloads expand recall demand; plain appends do not.
-        for (let seq = entry.target.cursor + 1; seq <= snapshot.cursor; seq++) {
-          if (affectsRange(snapshot.events[seq]!)) this.changed(entry, seq);
+        // A new snapshot may reveal a tail whose notification was lost.
+        for (let seq = entry.targetCursor + 1; seq <= snapshot.cursor; seq++) {
+          if (affectsRange(snapshot.events[seq]!, fullHistory)) this.changed(entry, seq);
         }
         this.bridge(entry, snapshot);
         entry.timings.verificationMs += performance.now() - observedAt;
-        const batch = await entry.cache.prepareBatch(cut, this.ctx.sessions.messageProjections, this.batch, scope);
+        const batch = await entry.cache.prepareBatch(cut, this.ctx.sessions.messageProjections,
+          { ...this.batch, selection: { kind: 'recall', fullHistory } }, scope);
         const timings = entry.cache.timings();
         entry.timings.classificationMs += timings!.classificationMs;
         entry.timings.metadataMs += timings!.metadataMs;
@@ -468,9 +480,10 @@ export class RecallPreparationService extends Service {
       const prepared = Object.freeze({ sessionId: entry.id, cursor: batch.cursor, batch, fingerprint: entry.seal!.fingerprint });
       entry.memory?.resize(this.entryBytes + retainedBytes(prepared));
       this.handles.set(prepared, { entry, epoch }); entry.prepared = prepared;
-      entry.satisfied = demand; entry.target = undefined; entry.state = entry.demand > demand ? 'queued' : 'ready'; entry.error = undefined;
+      entry.preparedFullHistory = fullHistory;
+      entry.satisfied = demand; entry.targetCursor = undefined; entry.state = entry.demand > demand ? 'queued' : 'ready'; entry.error = undefined;
       if (entry.state === 'ready') entry.buffer.clear();
-      for (const waiter of entry.waiters) if (waiter.demand <= demand) {
+      for (const waiter of entry.waiters) if (waiter.demand <= demand && waiter.fullHistory === fullHistory) {
         entry.waiters.delete(waiter); waiter.detach(); waiter.resolve(prepared);
       }
       this.scheduler.finish(task); entry.task = undefined;
@@ -482,7 +495,7 @@ export class RecallPreparationService extends Service {
         entry.state = 'queued';
         return;
       }
-      entry.epoch++; entry.cache.clear(); entry.seal = undefined; this.forgetPrepared(entry); entry.target = undefined;
+      entry.epoch++; entry.cache.clear(); entry.seal = undefined; this.forgetPrepared(entry); entry.targetCursor = undefined;
       entry.buffer.clear(); entry.state = 'failed'; entry.error = error;
       this.rejectWaiters(entry, error);
       this.scheduler.finish(task); entry.task = undefined;
@@ -525,7 +538,8 @@ export class RecallPreparationService extends Service {
       } else {
         const entry = task.entry; this.active = entry;
         await this.runBatch(task); this.active = undefined;
-        if (!this.closed && !entry.task && entry.state !== 'failed' && entry.demand > entry.satisfied) this.enqueue(entry);
+        if (!this.closed && !entry.task && entry.state !== 'failed'
+          && (entry.waiters.size || (this.ctx.recallPages.enabled && entry.demand > entry.satisfied))) this.enqueue(entry);
       }
       previous = task;
       // Observe newly arrived higher-priority work at the next batch boundary.

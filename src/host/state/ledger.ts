@@ -3,7 +3,7 @@ import { HarnessError } from '@deepseek-ai/dsh-llm';
 import { defineDomain, domainTable, type KvTable } from '@deepseek-ai/dsh-storage-domain';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import { z } from 'dsh-recollection-zod';
-import { resolveCallIdentity, type InteractionIdentity, type CallIdentity } from '../runtime/identity.js';
+import { interactionKey, resolveCallIdentity, type CallIdentity } from '../runtime/identity.js';
 
 const integer = z.number().int().nonnegative();
 const callSchema = z.strictObject({
@@ -25,7 +25,6 @@ export const diagnosticLedgerSpec = defineDomain({
   // as disposable per-record cache documents by the native JSON backend.
   layout: 'single', tables: { interactions: domainTable<string, DiagnosticLedgerRecord>(diagnosticLedgerRecord) },
 });
-export const interactionKey = (identity: InteractionIdentity): string => JSON.stringify([identity.sessionId, identity.interactionId]);
 
 declare module '@deepseek-ai/cordis' {
   interface Context { recallLedger: RecallCallLedger; }

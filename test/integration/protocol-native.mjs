@@ -47,6 +47,7 @@ export async function verifyProtocol(ctx) {
       }
     }
     assert.equal(inputSchema('search').properties.case_sensitive.default, false);
+    assert.match(inputSchema('search').properties.patterns.description, /Pattern order does not determine priority/);
     assert.equal(inputSchema('search').properties.order.default, 'newest');
     assert.equal(inputSchema('read').properties.scope.default, 'record');
     assert.equal(inputSchema('read').properties.target.default, 'text');
@@ -63,6 +64,7 @@ export async function verifyProtocol(ctx) {
     assert.notEqual(queryTermsId(terms), queryTermsId({ ...terms, patterns: ['A', 'B'] }));
     assert.equal(queryTermsId(terms), queryTermsId({ ...terms, case_sensitive: true }), 'regex ignores the literal-only flag');
     const literal = { ...terms, mode: 'literal' };
+    assert.equal(queryTermsId(literal), queryTermsId({ ...literal, patterns: ['B', ' A ', 'B'] }));
     assert.notEqual(queryTermsId(literal), queryTermsId({ ...literal, case_sensitive: true }), 'literal case sensitivity changes the query');
   });
   await check('source references resolve durable mappings and reject damage, wrong session, versions and cursors', async () => {

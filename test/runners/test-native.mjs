@@ -12,6 +12,10 @@ const run = await mkdtemp(join(root, 'run-'));
 const installation = JSON.parse(await readFile(new URL('../../.local/tools/rg-install.json', import.meta.url), 'utf8'));
 const manifest = JSON.parse(await readFile(new URL('../../.local/native-build/manifest.json', import.meta.url), 'utf8'));
 const production = process.argv.includes('--production');
+// Only the independent CLI gets the expected production ordering. Exercise the
+// production matcher with raw input and leave the frozen P1 comparison intact.
+const referenceTerms = query => production ? { ...query, patterns: [...new Set(query.patterns)].sort(),
+  case_sensitive: query.mode === 'literal' && query.case_sensitive } : query;
 const cli = new RgMatcher(installation.executable), candidate = production ? new NativeMatcher() : new PrototypeMatcher(), config = loadRecallConfig();
 const record = (parts, attachment) => ({ id: 'record', blocks: [...parts.map((text, index) => ({ index, path: `data.content[${index}]`, content: { type: 'text', text } })),
   ...(attachment ? [{ index: parts.length, path: `data.content[${parts.length}]`, content: { type: 'file', attachment } }] : [])] });
@@ -58,9 +62,7 @@ try {
       if (i % 11 === 0) attachment = { name:literals[random(literals.length)], description:literals[random(literals.length)] };
     }
     const source = record(parts, attachment);
-    // The frozen P1 candidate keeps its original contract; current regex searches use inline flags only.
-    const referenceQuery = production && query.mode === 'regex' ? { ...query, case_sensitive: false } : query;
-    const expected = await outcome(() => call(t => cli.match(source, referenceQuery, t)));
+    const expected = await outcome(() => call(t => cli.match(source, referenceTerms(query), t)));
     const actual = await outcome(() => call(t => candidate.match(source, query, t)));
     assert.deepEqual(actual, expected, `differential case ${i}: ${JSON.stringify({ parts, query, attachment })}`);
     summary.update(JSON.stringify({ i, query, parts, attachment, expected }));
@@ -69,7 +71,7 @@ try {
   }
   const identities = [];
   for (const patterns of [['['], ['valid','['], ['[','other','valid','[']]) {
-    const a = await outcome(() => call(t => cli.validate(terms(patterns), t)));
+    const a = await outcome(() => call(t => cli.validate(referenceTerms(terms(patterns)), t)));
     const b = await outcome(() => call(t => candidate.validate(terms(patterns), t)));
     assert.deepEqual(b, a); identities.push(b.invalidIdentity);
   }

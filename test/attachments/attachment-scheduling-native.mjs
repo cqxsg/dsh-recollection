@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { RecallHashLedger, RecallAttachmentService, loadRecallConfig } from '../../lib/index.js';
+import { RecallHashLedger, RecallAttachmentService, loadRecallConfig, nativeHashSources } from '../../lib/index.js';
 import { createHistoryFixture } from '../../support/fixtures/history.mjs';
 import { rangeFixture, text } from '../../support/fixtures/range.mjs';
 
@@ -98,6 +98,60 @@ export async function verifyAttachmentScheduling(ctx) {
         await until(() => ctx.recallHashes.records().find(r => r.source.sessionId === f.session.id)?.state === 'saved');
         assert.equal(ctx.recallHashes.records().find(r => r.source.sessionId === f.session.id).attempts, 2);
       } finally { blocked = false; ctx.fs.readByteRange = original; }
+    });
+    const ambiguous = [];
+    await check('relative paths require a unique declaration and execution in the same turn and step', async () => {
+      const first = 'first.txt', second = 'second.txt';
+      await writeFile(first, 'first file'); await writeFile(second, 'second file');
+      const observed = {};
+      for (const variant of ['different', 'same', 'split', 'identical', 'step', 'turn', 'missing', 'double-log']) {
+        const f = await fixture('path-' + variant), h = rangeFixture(f.session);
+        const block = (id, file_path) => h.callBlock(id, 'read', JSON.stringify({ file_path }));
+        const a = block('a', first), b = block(variant === 'different' ? 'b' : 'a', variant === 'identical' ? first : second);
+        const together = ['different', 'same', 'identical'].includes(variant);
+        const declaration = h.assistant(together ? [a, b] : [a], 2, 1);
+        if (variant === 'split') h.assistant([b], 2, 1);
+        const log = h.callLog(a, 2, 1);
+        if (variant === 'double-log') h.callLog(b, 2, 1);
+        if (variant !== 'missing') h.result(a, log, undefined, 2, 1);
+        if (variant === 'step' || variant === 'turn') {
+          const [turn, step] = variant === 'step' ? [2, 2] : [3, 1];
+          h.assistant([b], turn, step); h.result(b, h.callLog(b, turn, step), undefined, turn, step);
+        }
+        await f.flush(); await ctx.recallAttachments.idleAdmissions();
+        const rows = () => ctx.recallHashes.records().filter(r => r.source.sessionId === f.session.id);
+        await until(() => rows().every(r => ['saved', 'failed'].includes(r.state)));
+        observed[variant] = rows().map(r => [r.source.path, r.state]).sort();
+        if (['same', 'split', 'identical'].includes(variant)) ambiguous.push({ session: f.session, declaration });
+      }
+      const one = [[first, 'saved']], both = [...one, [second, 'saved']];
+      assert.deepEqual(observed, { different: one, same: [], split: [], identical: [], step: both, turn: both, missing: [], 'double-log': [] });
+    });
+    await check('ambiguous old tasks fail before file I/O and saved rows remain immutable', async () => {
+      await admission.dispose();
+      const keys = [];
+      for (const { session, declaration } of ambiguous) {
+        const [source] = nativeHashSources(session.header, declaration, session.snapshotEvents());
+        keys.push(await ctx.recallHashes.register({ ...source, cwd: session.header.cwd }));
+      }
+      const [pending, sampling, saved] = keys;
+      await ctx.recallHashes.table.put(sampling, { ...ctx.recallHashes.get(sampling), state: 'sampling', attempts: 1 });
+      const sample = ctx.recallHashes.records().find(r => r.source.sessionId === 'path-different').sample;
+      const old = { ...ctx.recallHashes.get(saved), state: 'saved', attempts: 1, sample };
+      await ctx.recallHashes.table.put(saved, old);
+      const read = ctx.fs.readByteRange;
+      let reads = 0;
+      ctx.fs.readByteRange = async function(...args) { reads++; return read.apply(this, args); };
+      try {
+        admission = await ctx.plugin(RecallAttachmentService);
+        await until(() => [pending, sampling].every(key => ['saved', 'failed'].includes(ctx.recallHashes.get(key).state)));
+        for (const [attempts, key] of [pending, sampling].entries()) {
+          const row = ctx.recallHashes.get(key);
+          assert.equal(row.reason, 'source_unverifiable'); assert.equal(row.attempts, attempts);
+        }
+        assert.equal(reads, 0);
+        assert.deepEqual(ctx.recallHashes.get(saved), old);
+      } finally { ctx.fs.readByteRange = read; }
     });
     const evidence = join(process.env.DSH_HOME, '..', 'attachment-scheduling-evidence.json');
     await writeFile(evidence, JSON.stringify({ cases, records: ctx.recallHashes.records(), status: ctx.recallAttachments.status() }, null, 2)); console.log(`Attachment scheduling evidence: ${evidence}`);

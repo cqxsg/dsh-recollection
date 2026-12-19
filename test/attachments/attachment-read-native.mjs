@@ -101,6 +101,21 @@ export async function verifyAttachmentRead(ctx) {
       finally { ctx.fs.processPathFromHostPath = mapping; }
       assert.equal(ctx.recallHashes.records().some(r => r.source.sessionId === agent.id), false);
     });
+    await check('only a repeat of the whole invalid attachment selection after feedback closes recall', async () => {
+      const agent = await seed('attachment-invalid-group', [text('needle'), { type: 'file', attachment: file }]);
+      const item = (await h.search(agent)).value.items[0], valid = item.attachments[0].ref;
+      const { version, handle, recordKey, ...locator } = ctx.recallReferences.resolve(item.ref, agent.id);
+      const old = await ctx.recallReferences.issue({ ...locator, fingerprint: '0'.repeat(64) }, new AbortController().signal);
+      const bad = ['malformed', 'expired:a1', old.handle + ':a1', item.ref + ':a9'];
+      const attempt = async refs => {
+        const result = (await drive(agent, request(item, 'attachments', refs))).value;
+        assert.equal(result.code, 'invalid_attachment');
+        return result.budget.closed;
+      };
+      assert.equal(await attempt([bad[0]]), false);
+      assert.equal(await attempt([valid, ...bad]), false);
+      assert.equal(await attempt([...bad].reverse().concat(bad[2], valid)), true);
+    });
     await check('new empty decisions survive restart, coexist with legacy refs and cannot be bypassed by selecting a path', async () => {
       const stat = ctx.fs.stat, calls = [];
       ctx.fs.stat = async function(target, ...args) { calls.push(this.processPath(target)); return stat.call(this, target, ...args); };

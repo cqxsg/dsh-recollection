@@ -10,6 +10,7 @@ import { retainedBytes, type MemoryHolder } from '../runtime/memory.js';
 import { commandInputPath, userHistoryContent } from './user-content.js';
 
 type RecallContent = Extract<ContentBlock, { type: RangeBlock['type'] }>;
+export const isSessionSnapshot = (record: { origin: RecordOrigin }) => record.origin.sourceKind === 'session-reference';
 export interface RecordOrigin {
   readonly historyId: string;
   readonly sessionId: string;
@@ -61,7 +62,7 @@ export interface RecordToolPair {
   readonly nativeCallSeqs: readonly number[];
   readonly status: 'paired' | 'result_excluded' | 'call_record_missing' | 'result_missing' | 'ambiguous';
 }
-export type RecordSelection = { readonly kind: 'recall' } | {
+export type RecordSelection = { readonly kind: 'recall'; readonly fullHistory?: boolean } | {
   readonly kind: 'events';
   readonly eventSeqs: readonly number[];
   readonly includeToolPairs?: boolean;
@@ -221,8 +222,7 @@ interface PreparedMetadata {
   all: Descriptor[]; byId: Map<string, Descriptor>; layouts: Map<number, string>; pairs: Map<string, RecordToolPair>;
 }
 const pairKey = (historyId: string, turn: number | null, step: number | null, id: string, trace?: PerformanceSpan) => identity([historyId, turn, step, id], trace);
-const descriptorMetadata = (d: Descriptor) => ({ id: d.id, origin: d.origin, role: d.role, kind: d.kind, ...(d.tool ? { tool: d.tool } : {}) });
-const recordMetadata = (r: CanonicalRecord) => ({ id: r.id, origin: r.origin, role: r.role, kind: r.kind, ...(r.tool ? { tool: r.tool } : {}) });
+const recordMetadata = (r: Descriptor | CanonicalRecord) => ({ id: r.id, origin: r.origin, role: r.role, kind: r.kind, ...(r.tool ? { tool: r.tool } : {}) });
 
 function nativeContent(event: SessionEvent): readonly ContentBlock[] {
   if (event.type === 'user/message') return userHistoryContent(event.data).content;
@@ -314,7 +314,7 @@ export function indexHistoryRecords(snapshot: HistorySnapshot, projections: read
   const all = descriptors(snapshot, inspection.originals(), historyId);
   const events = snapshot.events;
   const records = all.map(d => ({
-    ...descriptorMetadata(d), blockIndexes: d.blocks.map(b => b.index),
+    ...recordMetadata(d), blockIndexes: d.blocks.map(b => b.index),
     textChars: d.blocks.every(block => block.type === 'text') ? textSize(nativeContent(events[d.origin.seq]!), d.blocks) : null,
   }));
   return freeze({ historyId, records, gaps: sourceGaps(inspection.range), pairs: [...toolPairs(all, events, historyId, inspection.forwardedCalls).values()] });
@@ -329,7 +329,7 @@ function copyContent(block: RecallContent): RecallContent {
   return block.type === 'image' || block.type === 'file' ? { ...block, attachment: structuredClone(block.attachment) } as RecallContent : { ...block };
 }
 
-/** Per-session, memory-only canonical bodies. No queue, subscription or model tool. */
+/** Per-session, memory-only canonical bodies. */
 export class HistoryRecordCache {
   private binding: { sessionId: string; historyId: string } | undefined;
   private readonly entries = new Map<string, CanonicalRecord>();
@@ -360,7 +360,7 @@ export class HistoryRecordCache {
     this.metadata = metadata;
   }
   stats() { return { records: this.entries.size, sourceBlocks: [...this.entries.values()].reduce((sum, record) => sum + record.blocks.length, 0) }; }
-  /** Durations of the last successful batch, separate from deterministic records. */
+  /** Cleared when a batch starts. Both complete and incomplete returns set timings. */
   timings(): RecordBatchTimings | undefined { return this.timing; }
   private changed(message: string): never {
     this.clear();
@@ -428,7 +428,7 @@ export class HistoryRecordCache {
         layouts = new Map<number, string>();
         const perSource = new Map<number, Descriptor[]>();
         for (const d of all) { const group = perSource.get(d.origin.seq) ?? []; group.push(d); perSource.set(d.origin.seq, group); }
-        for (const [seq, group] of perSource) layouts.set(seq, identity(group.map(d => ({ ...descriptorMetadata(d), blocks: d.blocks })), phase));
+        for (const [seq, group] of perSource) layouts.set(seq, identity(group.map(d => ({ ...recordMetadata(d), blocks: d.blocks })), phase));
         phase?.count('layouts', layouts.size); phase?.end();
         phase = performanceDiagnostics()?.begin('records.compare', { sessionId: header.id, cursor });
         // Verify every cached source visible in this cut, including context-only
@@ -438,7 +438,7 @@ export class HistoryRecordCache {
           if (record.origin.seq > cursor) continue;
           phase?.count('cachedRecords', 1);
           const d = byId.get(record.id);
-          if (!d || !isDeepStrictEqual(descriptorMetadata(d), recordMetadata(record))) this.changed(`Original record identity changed at seq ${record.origin.seq}`);
+          if (!d || !isDeepStrictEqual(recordMetadata(d), recordMetadata(record))) this.changed(`Original record identity changed at seq ${record.origin.seq}`);
           const content = nativeContent(events[record.origin.seq]!);
           for (const block of record.blocks) {
             assertLive();
@@ -450,11 +450,8 @@ export class HistoryRecordCache {
         phase?.end();
         pairs = toolPairs(all, events, historyId, inspection.forwardedCalls);
         if (proof !== undefined) {
-        // inspectHistorySources constructs/freezeTree's range and originals;
-        // descriptors creates origins (including copied sourceEventSeqs), groups
-        // and tools; toolPairs builds fresh arrays. Their remaining fields are
-        // scalars. These are already detached, without cloning the whole graph.
-        // Never store the inspection closure, lease, events or projection function.
+        // Cache only detached metadata. Retaining the inspection closure, events,
+        // lease or projection functions would keep borrowed snapshot state alive.
         for (const d of all) {
           Object.freeze(d.origin.sourceEventSeqs); Object.freeze(d.origin); Object.freeze(d.blocks);
           if (d.tool) Object.freeze(d.tool); Object.freeze(d);
@@ -471,15 +468,23 @@ export class HistoryRecordCache {
         throw new RecallRecordsError('recall/records-invalid', 'Context positions must exist in the supplied snapshot');
       }
       if (selection.kind === 'records' && (!Array.isArray(selection.recordIds) || selection.recordIds.some(id => !byId.has(id)))) throw new RecallRecordsError('recall/records-invalid', 'Explicit canonical records must exist in the fixed snapshot');
-      const seqs = new Set(selection.kind === 'recall' ? inspection.range.sources.map(source => source.seq) : selection.kind === 'events' ? selection.eventSeqs : []);
-      const wanted = new Set(selection.kind === 'records' ? selection.recordIds : all.filter(d => seqs.has(d.origin.seq)).map(d => d.id));
-      if (selection.kind !== 'recall' && selection.includeToolPairs) {
-        for (const d of all) if (wanted.has(d.id) && d.tool) {
-          const pair = pairs.get(d.tool.pairId)!;
-          if (pair.status === 'paired') for (const id of [...pair.callRecordIds, ...pair.resultRecordIds]) wanted.add(id);
+      let selected: Descriptor[];
+      if (selection.kind === 'recall') {
+        // The injected snapshot is separate from the user's own message.
+        // Keep the index intact for verification of previously issued refs.
+        selected = selection.fullHistory ? all.filter(d => !isSessionSnapshot(d))
+          : all.filter(d => d.source.retention !== 'retained');
+      } else {
+        const seqs = new Set(selection.kind === 'events' ? selection.eventSeqs : []);
+        const wanted = new Set(selection.kind === 'records' ? selection.recordIds : all.filter(d => seqs.has(d.origin.seq)).map(d => d.id));
+        if (selection.includeToolPairs) {
+          for (const d of all) if (wanted.has(d.id) && d.tool) {
+            const pair = pairs.get(d.tool.pairId)!;
+            if (pair.status === 'paired') for (const id of [...pair.callRecordIds, ...pair.resultRecordIds]) wanted.add(id);
+          }
         }
+        selected = all.filter(d => wanted.has(d.id));
       }
-      const selected = all.filter(d => wanted.has(d.id));
       const reusedRecords = selected.filter(d => this.entries.has(d.id)).length;
       phase?.count('selectedRecords', selected.length); phase?.count('toolPairs', pairs.size); phase?.end();
       const work = new WorkSlice(settings.chunkChars, settings.yieldMs, signal);
@@ -501,7 +506,7 @@ export class HistoryRecordCache {
           assertLive();
           blocks.push({ index: block.index, path, fingerprint, content: value, attachmentBytes: value.type === 'image' || value.type === 'file' ? 'not_loaded' : 'not_applicable' });
         }
-        const metadata = descriptorMetadata(d);
+        const metadata = recordMetadata(d);
         const fingerprint = identity({ ...metadata, blocks: blocks.map(block => block.fingerprint) });
         assertLive();
         // Atomic publication of the whole record and all its block coverage.

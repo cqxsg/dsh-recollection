@@ -4,6 +4,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadLayeredEnv } from '@deepseek-ai/dsh-app-boot';
 import { runProfile } from '@deepseek-ai/dsh/profile-boot';
+import { waitForRecallPlugin } from '../../../support/wait-for-recall.mjs';
 import * as typert from '@deepseek-ai/dsh-typert-registry';
 import { recallHarness } from '../../../support/fixtures/recall-harness.mjs';
 import { human } from '../../../support/fixtures/scripted-model.mjs';
@@ -26,8 +27,7 @@ const until = async fn => { const limit = performance.now() + 15_000; while (!fn
 let runtime, h, mount, restore;
 try {
   runtime = await runProfile({ environment: loadLayeredEnv('recall-prewarm'), profile: 'web', patchFiles: [process.argv[3]], args: ['--host', '127.0.0.1', '--port', '0', '--no-open'] });
-  // Web startup can finish while this plugin is still loading its persistent state.
-  await [...runtime.ctx.loader.entries()].find(entry => entry.options.id === 'recall')?.fiber.await();
+  await waitForRecallPlugin(runtime.ctx);
   const ctx = mode === 'typert-absent' ? runtime.ctx.isolate('typert') : runtime.ctx;
   if (mode === 'typert-absent') assert.equal(ctx.get('typert'), undefined, 'Recall scope has no Typert service');
   if (mode === 'init-failure') restore = replace(ctx.typert, 'register', () => { throw new Error('Injected Remote registration failure'); });

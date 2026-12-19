@@ -48,6 +48,7 @@ export class MemoryHolder {
 export class RecallMemoryBudget {
   private readonly owners = new Map<string, Owner>();
   private readonly pins = new Map<string, number>();
+  private readonly drainingLimits = new Map<string, number>();
   private readonly reclaimOnIdle = new Set<string>();
   private readonly bodies = new Map<CanonicalRecord, Body>();
   private readonly sizes = new WeakMap<CanonicalRecord, number>();
@@ -57,10 +58,21 @@ export class RecallMemoryBudget {
   private evictions = 0;
   private rejected = 0;
   private closed = false;
-  readonly limitBytes: number;
+  private limit: number;
+  get limitBytes() { return this.limit; }
+  set limitBytes(bytes: number) {
+    if (!Number.isSafeInteger(bytes) || bytes < 1) throw new TypeError('Memory limit must be a positive safe integer');
+    // A smaller preference cannot revoke memory that an admitted batch
+    // still needs to finish. The exception ends with its last session pin.
+    if (bytes < this.limit) {
+      for (const id of this.pins.keys()) this.drainingLimits.set(id, Math.max(this.limit, this.drainingLimits.get(id) ?? 0));
+    }
+    this.limit = bytes;
+    this.trim();
+  }
   readonly maxSessions: number;
   constructor(options: { limitBytes?: number; maxSessions?: number; isCurrent?: (id: string) => boolean } = {}) {
-    this.limitBytes = options.limitBytes ?? RECALL_MEMORY_LIMITS.bytes;
+    this.limit = options.limitBytes ?? RECALL_MEMORY_LIMITS.bytes;
     this.maxSessions = options.maxSessions ?? RECALL_MEMORY_LIMITS.sessions;
     if (![this.limitBytes, this.maxSessions].every(n => Number.isSafeInteger(n) && n > 0)) throw new TypeError('Memory limits must be positive safe integers');
     this.isCurrent = options.isCurrent ?? (() => false);
@@ -75,8 +87,10 @@ export class RecallMemoryBudget {
       const n = (this.pins.get(id) ?? 1) - 1;
       if (n) this.pins.set(id, n); else {
         this.pins.delete(id);
+        this.drainingLimits.delete(id);
         const reclaim = this.reclaimOnIdle.delete(id);
         if (this.closed || reclaim) this.evict(id);
+        this.trim();
       }
     };
   }
@@ -97,13 +111,23 @@ export class RecallMemoryBudget {
     return holder;
   }
   private highWater() { this.peak = Math.max(this.peak, this.used); }
-  private reserve(delta: () => number, except: string, owners = 0) {
-    if (this.used + delta() <= this.limitBytes && this.owners.size + owners <= this.maxSessions) return;
-    const candidates = [...this.owners.values()].filter(o => o.id !== except && !o.evicting && !this.pinned(o.id))
+  private idleOwners(except?: string) {
+    return [...this.owners.values()].filter(o => o.id !== except && !o.evicting && !this.pinned(o.id))
       .sort((a, b) => Number(this.isCurrent(a.id)) - Number(this.isCurrent(b.id)) || a.touched - b.touched);
-    for (const candidate of candidates) {
+  }
+  private trim() {
+    if (this.used <= this.limitBytes) return;
+    for (const owner of this.idleOwners()) {
+      this.evict(owner.id);
+      if (this.used <= this.limitBytes) return;
+    }
+  }
+  private reserve(delta: () => number, except: string, owners = 0) {
+    const limit = Math.max(this.limitBytes, this.drainingLimits.get(except) ?? 0);
+    if (this.used + delta() <= limit && this.owners.size + owners <= this.maxSessions) return;
+    for (const candidate of this.idleOwners(except)) {
       this.evict(candidate.id);
-      if (this.used + delta() <= this.limitBytes && this.owners.size + owners <= this.maxSessions) return;
+      if (this.used + delta() <= limit && this.owners.size + owners <= this.maxSessions) return;
     }
     // An owner that fills its own budget must not be stuck on every retry,
     // which would pin it again before LRU could reclaim it. Drain first.
@@ -146,8 +170,9 @@ export class RecallMemoryBudget {
       if (!holder.owner.holders.size) { this.owners.delete(holder.owner.id); this.used -= OWNER + holder.owner.id.length * 2; }
     }
   }
-  /** Whole inactive session. Callbacks must remove actual JS owners before the
-   * corresponding accounting is released. A failed callback is not freed. */
+  /** Pins block eviction. Current sessions rank last when making room.
+   * Each callback must drop its references before its charge is released.
+   * A failing callback leaves that holder charged. */
   evict(id: string): boolean {
     const owner = this.owners.get(id);
     if (!owner || owner.evicting || this.pinned(id)) return false;

@@ -27,7 +27,8 @@ export async function verifyPreparation(ctx) {
   const check = async (name, action) => { await action(); evidence.cases.push(name); console.log(`PASS: ${name}`); };
   const fiber = [...ctx.registry.get(RecallPreparationService).fibers][0];
   const previous = ctx.recallPreparation;
-  fiber.update({ maxBufferedEvents: 4, batch: { maxRecords: 1, maxTextChars: 64 } }, true);
+  let fullHistory = false;
+  fiber.update({ compatibilityMode: () => fullHistory, maxBufferedEvents: 4, batch: { maxRecords: 1, maxTextChars: 64 } }, true);
   await until(() => ctx.recallPreparation && ctx.recallPreparation !== previous, 'small-batch test configuration');
   await fiber.await();
   const fixtures = [];
@@ -56,6 +57,22 @@ export async function verifyPreparation(ctx) {
   const ready = id => until(() => ctx.recallPreparation.status(id)?.state === 'ready', `ready ${id}`);
   const capture = startPerformanceCapture({ maxEvents: 128 });
   try {
+    await check('opposite modes have independent selections and compatibility mode preloads ordinary appends', async () => {
+      const item = await fixture('selection', ['first', 'second', 'third'], false);
+      const id = item.session.id;
+      for (const mode of [false, true]) {
+        const [one, two] = await Promise.all([ctx.recallPreparation.wait(id, undefined, mode),
+          ctx.recallPreparation.wait(id, undefined, !mode)]);
+        assert.deepEqual([records(one).length, records(two).length], mode ? [3, 0] : [0, 3]);
+      }
+      fullHistory = true;
+      try {
+        appendTurn(item.session, 4, 'ordinary fourth message');
+        await ready(id);
+        assert.equal(ctx.recallPreparation.status(id).preparedCursor, item.session.seq - 1);
+        assert.equal(ctx.recallPreparation.status(id).records, 4);
+      } finally { fullHistory = false; }
+    });
     await check('authorized old-session page receipt queues cold preheat without awaiting a native read', async () => {
       const item = await fixture('page'); await item.close();
       const id = item.session.id, peer = new Peer(ctx, { principal: { kind: 'preparation-test' } });
@@ -110,6 +127,26 @@ export async function verifyPreparation(ctx) {
       assert.equal(ctx.recallPreparation.status(id).records, 2);
       assert.ok(ctx.recallPreparation.status(id).preparedCursor > old.cursor);
       ctx.recallHost.reportView({ ...report, sequence: 5, activationSequence: 2, view: { ...view(id), closed: true } }, signal);
+    });
+
+    await check('empty and first-event cursors remain visible while preparing and clear on completion', async () => {
+      const item = await fixture('cursor-boundaries', []), id = item.session.id;
+      const service = ctx.recallPreparation, history = ctx.recallHistory;
+      const withSnapshot = history.withSnapshot.bind(history), targets = [];
+      const restore = replace(history, 'withSnapshot', (sessionId, operation, ...args) =>
+        withSnapshot(sessionId, async (...scope) => {
+          const result = await operation(...scope);
+          if (sessionId === id) targets.push(service.status(id).targetCursor);
+          return result;
+        }, ...args));
+      try {
+        assert.equal((await prepared(id)).cursor, -1);
+        assert.equal(service.status(id).targetCursor, null);
+        item.session.append('turn/start', { turn: 1 }); await item.flush();
+        assert.equal((await prepared(id)).cursor, 0);
+        assert.equal(service.status(id).targetCursor, null);
+        assert.deepEqual(targets, [-1, 0]);
+      } finally { restore(); }
     });
 
     await check('one fixed target completes while concurrent demand requeues; cancelling one waiter preserves shared work', async () => {
@@ -248,6 +285,7 @@ export async function verifyPreparation(ctx) {
 
     await check('missing, truncated and unavailable sources fail explicitly while other sessions continue', async () => {
       await assert.rejects(prepared('preparation-does-not-exist'));
+      ctx.recallPreparation.warm('preparation-does-not-exist');
       assert.equal(ctx.recallPreparation.status('preparation-does-not-exist').state, 'failed');
       const item = await fixture('truncate'), id = item.session.id, previous = await prepared(id);
       const restore = replace(ctx.sessionQuery, 'observeSession', async (sessionId, options) => {

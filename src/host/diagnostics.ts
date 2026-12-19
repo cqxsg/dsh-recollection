@@ -1,10 +1,9 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
 import { HarnessError } from '@deepseek-ai/dsh-llm';
 import { defineTool, ToolArgsError, TOOL_ABORTED, type ToolRunContext } from '@deepseek-ai/dsh-tools';
+import { DIAGNOSTIC_TOOL_NAME } from './tool-names.js';
 import type {} from './history/history.js';
 import type {} from './state/ledger.js';
-
-export const DIAGNOSTIC_TOOL_NAME = 'recall_diagnostic_history';
 
 declare module '@deepseek-ai/cordis' {
   interface Context { recallDiagnostics: RecallDiagnosticTools; }

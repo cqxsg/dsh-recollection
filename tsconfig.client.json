@@ -1,4 +1,5 @@
 {
   "extends": "./tsconfig.json",
-  "include": ["src/client/**/*.ts", "src/shared/**/*.ts"]
+  "compilerOptions": { "jsx": "react" },
+  "include": ["src/client/**/*.ts", "src/client/**/*.tsx", "src/shared/**/*.ts"]
 }

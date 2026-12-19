@@ -81,7 +81,7 @@ export class PerformanceCapture {
       maxEvents: this.maxEvents, maxPending: this.maxPending, active: this.active, untrackedPending: this.untrackedPending,
       droppedEvents: this.droppedEvents, aggregates: Object.fromEntries(this.aggregates), events: this.events, pending: [...this.pending.values()],
       unmeasured: { childCpu: null, childRss: null, simultaneousTreeRss: null, cliCompileMs: null,
-        reason: 'Span recorder only. See the separate processResources capture when enabled; CLI has no compilation/readiness handshake.' } });
+        reason: 'See processResources for resource samples when enabled. The CLI does not report compilation time. The worker reports readiness on matcher.process and compileMs on matcher.unit.' } });
   }
   stop() {
     if (current === this) current = undefined;

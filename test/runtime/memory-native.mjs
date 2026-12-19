@@ -62,20 +62,27 @@ export async function verifyRecallMemory(ctx, h, check) {
   });
   await check('matching capacity failure publishes neither half a batch nor a completed page, and retries the unconfirmed records', async () => {
     const { agent } = await h.seed('memory-match-refused', ['needle first', 'needle second', 'needle third']);
-    const memory = ctx.recallMemory.budget, matcher = ctx.recallTools.search.matcher, original = matcher.match.bind(matcher), limit = memory.limitBytes;
-    let hits = 0, discarded;
+    const memory = ctx.recallMemory.budget, matcher = ctx.recallTools.search.matcher, original = matcher.match.bind(matcher);
+    let hits = 0, discarded, restoreLimit;
     const drop = ctx.recallTools.search.drop.bind(ctx.recallTools.search);
     const undoDrop = replace(ctx.recallTools.search, 'drop', query => {
       if (query.sessionId === agent.id) discarded = { scanned: query.scanned, matches: query.matches.length, complete: query.complete };
       return drop(query);
     });
-    const undo = replace(matcher, 'match', async (...args) => { const hit = await original(...args); hits++; memory.limitBytes = 1; return hit; });
+    const undo = replace(matcher, 'match', async (...args) => {
+      const hit = await original(...args);
+      hits++;
+      // Force an allocation refusal. A live preference change deliberately
+      // allows a pinned batch to finish under its previous limit.
+      restoreLimit ??= replace(memory, 'limitBytes', 1);
+      return hit;
+    });
     try {
       const result = (await h.search(agent)).value; assert.equal(result.code, 'cache_resource_limit'); assert.equal(result.scanComplete, false);
       assert.deepEqual(result.items, []); assert.equal(hits, 2, 'both started members drained');
       assert.deepEqual(discarded, { scanned: 0, matches: 0, complete: false });
       assert.equal(memory.owners.has(agent.id), false, 'failed full owner is released only after the call drains');
-    } finally { memory.limitBytes = limit; undo(); undoDrop(); }
+    } finally { restoreLimit?.(); undo(); undoDrop(); }
     const retry = (await h.search(agent, recovery())).value; assert.equal(retry.status, 'ok'); assert.equal(retry.totalHits, 3);
     assert.equal(retry.budget.search_remaining, 4); assert.equal(retry.budget.shared_remaining, 10);
   });
@@ -101,7 +108,7 @@ export async function verifyRecallMemory(ctx, h, check) {
     assert.equal(second.code, 'invalid_pattern'); assert.equal(second.budget.closed, true); assert.equal(state(agent).shared, 10);
   });
   await check('Host cache size changes on reload without changing durable grants or invalidating source refs', async () => {
-    const entry = [...ctx.loader.entries()].find(entry => entry.options.id === 'recall'), original = structuredClone(entry.fiber.config);
+    const entry = [...ctx.loader.entries()].find(entry => entry.options.id === 'recall'), original = structuredClone(entry.options.config ?? {});
     const apply = async config => {
       const old = ctx.recallMemory.budget, until = performance.now() + 15000;
       entry.fiber.update(config, true);

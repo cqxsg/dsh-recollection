@@ -79,6 +79,32 @@ export async function verifyRecords(ctx) {
     assert.ok(cache.stats().records > 0);
   });
 
+  await check('compatibility selection keeps the user message, drops injected copies and reuses pruned tool originals', async () => {
+    const session = detached(), f = rangeFixture(session), cache = new HistoryRecordCache();
+    const full = async () => cache.records(await prepare(cache, session, { selection: { kind: 'recall', fullHistory: true } }));
+    const user = f.user([text('needle in my own words')]);
+    f.user([text('needle from another conversation')], { kind: 'session-reference' });
+    const own = f.callBlock('own', 'recall_search'), other = f.callBlock('other', 'third_party_summary');
+    const assistant = f.assistant([{ type: 'reasoning', text: 'private' }, text('assistant reply'), own, other]);
+    f.result(own, f.callLog(own), [text('copied reply')]);
+    const result = f.result(other, f.callLog(other), [text('summary as tool output')]);
+    assert.deepEqual(cache.records(await prepare(cache, session)), []);
+    const before = await full();
+    assert.deepEqual(before.map(r => [r.origin.seq, r.kind]), [[user.seq, 'message'], [assistant.seq, 'message'],
+      [assistant.seq, 'tool_call'], [result.seq, 'tool_result']]);
+    assert.deepEqual(contents(before).filter(b => b.type === 'text').map(b => b.text),
+      ['needle in my own words', 'assistant reply', 'summary as tool output']);
+    assert.equal(before[3].tool.name, 'third_party_summary');
+    assert.equal(before[3].tool.pairId, before[2].tool.pairId);
+    f.prune(result);
+    assert.deepEqual(cache.records(await prepare(cache, session)), [before[3]]);
+    assert.deepEqual(await full(), before);
+    f.summary([user.seq]);
+    assert.deepEqual(cache.records(await prepare(cache, session)), [before[0], before[3]]);
+    assert.deepEqual(await full(), before);
+    cache.dispose();
+  });
+
   await check('tool pair expansion uses identity rather than adjacency and reports missing or ambiguous counterparts', async () => {
     const session = detached(), f = rangeFixture(session), cache = new HistoryRecordCache();
     const a = f.callBlock('pair'), b = f.callBlock('pair', 'read_image');

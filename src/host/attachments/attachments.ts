@@ -88,12 +88,12 @@ export function fileFailure(error: unknown): Exclude<AccessState, 'accessible'> 
   return 'error';
 }
 /** All probes use the executing world's provider; no Host-side read or export fallback. */
-export async function accessAttachment(ctx: Context, source: AttachmentSource, cwd: string | undefined, signal: AbortSignal, resolvedPath?: string): Promise<AttachmentAccess> {
+export async function accessAttachment(ctx: Context, source: AttachmentSource, cwd: string | undefined, signal: AbortSignal): Promise<AttachmentAccess> {
   signal.throwIfAborted();
   const fs = ctx.get('fs');
   if (!fs) return { state: 'unreachable', reason: 'filesystem_provider_unavailable' };
   try {
-    let path: string | undefined = resolvedPath ?? source.path;
+    let path = source.path;
     if (source.media) {
       const attachments = ctx.get('attachments');
       if (!attachments) return { state: 'unreachable', reason: 'attachment_store_unavailable' };

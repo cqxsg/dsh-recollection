@@ -6,7 +6,7 @@ import { userHistoryContent } from '../history/user-content.js';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { blockAttachments, type AttachmentSource } from './attachments.js';
 import { fullyQualifiedWindowsPath, historicalPathAvailable } from './historical-path.js';
-import { historicalDirectory, resultDeclarations, toolDirectory } from './historical-directory.js';
+import { historicalDirectory, toolPair, toolDirectory, pairedToolDirectory, type ToolPair } from './historical-directory.js';
 import { argumentsHash } from '../runtime/identity.js';
 import { hashKey, type HashSource } from './hash-ledger.js';
 import type { CanonicalRecord } from '../history/records.js';
@@ -14,31 +14,47 @@ import type {} from '../history/preparation.js';
 import type {} from '../history/history.js';
 import { RecallError } from '../protocol.js';
 
-function sourceBinding(header: SessionHeader, seq: number, time: number, messageId: string, sourceKind: string, content: Readonly<ContentBlock>, source: AttachmentSource, cwd?: string): HashSource {
+function sourceBinding(header: SessionHeader, seq: number, time: number, messageId: string, sourceKind: string, content: Readonly<ContentBlock>, source: AttachmentSource, directory: () => string | undefined): HashSource {
   // Preserve published bindings only for genuinely cwd-independent paths.
-  if (fullyQualifiedWindowsPath(source.path!)) cwd = header.cwd;
+  const cwd = fullyQualifiedWindowsPath(source.path!) ? header.cwd : directory();
   return { sessionId: header.id, seq, messageId, block: source.block, selector: source.selector,
     fingerprint: argumentsHash([header, seq, time, messageId, sourceKind, source.block, source.selector, content]),
     referenceText: source.original!, path: source.path!, ...(cwd ? { cwd } : {}), recordedAt: time };
+}
+// Declarations admit only fully qualified paths. Results admit only their paired
+// relative block. Recovery verifies just the persisted block against the current cut.
+function toolSources(header: SessionHeader, event: SessionEvent<'assistant/message'>, events: readonly SessionEvent[], inherited: number,
+  selection?: 'declaration' | { blockIndex: number; pair?: ToolPair }) {
+  const { message } = event.data;
+  const pair = typeof selection === 'object' ? selection.pair : undefined;
+  const bind = (block: ContentBlock | undefined, index: number) => {
+    if (block?.type !== 'tool-call') return [];
+    const [source] = blockAttachments(block, index, 'assistant', 'tool_call');
+    if (source?.type !== 'path') return [];
+    if (selection === 'declaration' && !fullyQualifiedWindowsPath(source.path!)) return [];
+    if (pair && fullyQualifiedWindowsPath(source.path!)) return [];
+    return [sourceBinding(header, event.seq, event.time, message.id, message.source.kind, block, source,
+      () => pair ? pairedToolDirectory(header, events, pair, inherited) : toolDirectory(header, events, event, block.id, inherited))];
+  };
+  return typeof selection === 'object' ? bind(message.content[selection.blockIndex], selection.blockIndex) : message.content.flatMap(bind);
 }
 export function nativeHashSources(header: SessionHeader, event: SessionEvent, events: readonly SessionEvent[] = [], inherited = 0, confirmed?: ReadonlySet<string>): HashSource[] {
   if (event.surfaceOp !== 'append') return [];
   if (event.type === 'user/message' && event.data.source.kind === 'user') {
     return event.data.content.flatMap((block, index) => blockAttachments(block, index, 'user', 'message')
-      .filter(a => a.type === 'path' && (!confirmed || confirmed.has(a.path!))).map(a => sourceBinding(header, event.seq, event.time, event.data.id, event.data.source.kind, block, a, historicalDirectory(header, events, event.seq, inherited))));
+      .filter(a => a.type === 'path' && (!confirmed || confirmed.has(a.path!))).map(a => sourceBinding(header, event.seq, event.time, event.data.id, event.data.source.kind, block, a, () => historicalDirectory(header, events, event.seq, inherited))));
   }
-  if (event.type === 'assistant/message') {
-    return event.data.message.content.flatMap((block, index) => blockAttachments(block, index, 'assistant', 'tool_call')
-      .filter(a => a.type === 'path').map(a => sourceBinding(header, event.seq, event.time, event.data.message.id, event.data.message.source.kind, block, a,
-        block.type === 'tool-call' ? toolDirectory(header, events, event, block.id, inherited) : undefined)));
-  }
+  if (event.type === 'assistant/message') return toolSources(header, event, events, inherited);
   return [];
 }
 export function recordHashSource(header: SessionHeader, record: CanonicalRecord, source: AttachmentSource, events: readonly SessionEvent[] = [], inherited = 0): HashSource {
   const block = record.blocks.find(b => b.index === source.block)!.content;
-  const event = events[record.origin.seq];
   return sourceBinding(header, record.origin.seq, record.origin.time, record.origin.messageId, record.origin.sourceKind,
-    block, source, block.type === 'tool-call' && event ? toolDirectory(header, events, event, block.id, inherited) : historicalDirectory(header, events, record.origin.seq, inherited));
+    block, source, () => {
+      if (block.type !== 'tool-call') return historicalDirectory(header, events, record.origin.seq, inherited);
+      const event = events[record.origin.seq];
+      return event && toolDirectory(header, events, event, block.id, inherited);
+    });
 }
 // One row per candidate-bearing user text block. An empty array is a durable
 // negative decision. The key also binds command arguments and original offsets.
@@ -96,13 +112,16 @@ export class RecallAttachmentService extends Service {
       if (event.type === 'user/message' && !checks.length) return;
       const hashes = ctx.get('recallHashes');
       if (!hashes && !checks.length) return;
-      const events = session.snapshotEvents(), inherited = session.inheritedEventCount;
-      const tools = !hashes || user ? [] : event.type === 'tool/result'
-        ? resultDeclarations(events, event).filter(e => e.seq >= inherited).flatMap(e => nativeHashSources(session.header, e, events, inherited).filter(s => {
-          const block = e.data.message.content[s.block];
-          return !fullyQualifiedWindowsPath(s.path) && block?.type === 'tool-call' && block.id === event.data.message.toolCallId;
-        }))
-        : nativeHashSources(session.header, event, events, inherited).filter(s => fullyQualifiedWindowsPath(s.path));
+      const events = event.type === 'assistant/message' ? [] : session.snapshotEvents(), inherited = session.inheritedEventCount;
+      let tools: HashSource[] = [];
+      if (hashes && event.type === 'tool/result' && event.surfaceOp === 'append') {
+        const pair = toolPair(events, event.data.turn, event.data.step, event.data.message.toolCallId);
+        if (pair && pair.result.seq === event.seq && pair.declaration.seq >= inherited) {
+          tools = toolSources(session.header, pair.declaration, events, inherited, { blockIndex: pair.blockIndex, pair });
+        }
+      } else if (hashes && event.type === 'assistant/message' && event.surfaceOp === 'append') {
+        tools = toolSources(session.header, event, events, inherited, 'declaration');
+      }
       if (!checks.length && !tools.length) return;
       const signal = this.lifetime.signal;
       const work = Promise.resolve().then(async () => {
@@ -166,7 +185,11 @@ export class RecallAttachmentService extends Service {
         try {
           const matches = await this.ctx.recallHistory.withSnapshot(row.source.sessionId as SessionId, (snapshot, scope) => {
             scope.throwIfAborted(); const event = snapshot.events[row.source.seq];
-            return event && event.seq >= snapshot.inheritedEventCount && nativeHashSources(snapshot.header, event, snapshot.events, snapshot.inheritedEventCount, new Set([row.source.path])).some(source => argumentsHash(source) === argumentsHash(row.source));
+            if (!event || event.seq < snapshot.inheritedEventCount || event.surfaceOp !== 'append') return false;
+            const sources = event.type === 'assistant/message'
+              ? toolSources(snapshot.header, event, snapshot.events, snapshot.inheritedEventCount, { blockIndex: row.source.block })
+              : nativeHashSources(snapshot.header, event, snapshot.events, snapshot.inheritedEventCount, new Set([row.source.path]));
+            return sources.some(source => argumentsHash(source) === argumentsHash(row.source));
           }, signal, { waitForQuiescence: true });
           if (!matches || !historicalPathAvailable(row.source.path, row.source.cwd)) throw new RecallError('hash_source_changed', 'Registered native reference no longer has a verifiable historical target.');
           if (row.resolvedPath) {

@@ -26,7 +26,7 @@ interface Page {
   activationOrder: number;
 }
 
-/** Host-only diagnostic state. Registration capabilities never leave via snapshots. */
+/** Host-only view for scheduling, eviction and diagnostics. Omits registration credentials. */
 export interface PageSnapshot {
   readonly pageId: string;
   readonly sequence: number;

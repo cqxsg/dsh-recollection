@@ -7,6 +7,7 @@ import type {} from '@deepseek-ai/dsh-client-connection/client';
 import { TYPERT_REMOTE } from '../../lib/typert.remote-client.js';
 import { PageObserver } from './observer.js';
 import { PageReporter } from './reporter.js';
+import { registerSettings } from './settings.js';
 import { installCommandPresentation, type PresentationStatus, type PresentationSlots, type PresentationLocale } from './command-presentation.js';
 
 declare module '@deepseek-ai/cordis' {
@@ -47,6 +48,7 @@ export class RecallClientService extends Service {
 export const inject = ['remote', 'sessions', 'layout'];
 
 export async function apply(ctx: Context): Promise<() => void | Promise<void>> {
+  ctx.inject(['slots', 'locale', 'configForms'], registerSettings);
   const unmount = await ctx.remote.$mount(TYPERT_REMOTE);
   ctx.plugin(RecallClientService);
   return unmount;

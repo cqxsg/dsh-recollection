@@ -43,7 +43,7 @@ async function executablePath(binary: string): Promise<string> {
     const candidate = join(folder.replace(/^"|"$/g, ''), binary + suffix);
     try { await access(candidate); return realpath(candidate); } catch {}
   }
-  throw new RecallError('rg_unavailable', `ripgrep ${RG_VERSION} is required; install the verified release and configure rgPath.`);
+  throw new RecallError('rg_unavailable', `CLI comparison requires ripgrep ${RG_VERSION}. Use "npm run setup:rg" for the test runner or pass the executable path to RgMatcher.`);
 }
 const scalarSafe = (text: string) => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text);
 function patternArgs(terms: SearchTerms): string[] {
@@ -89,7 +89,7 @@ export class RgMatcher {
     await this.initializing;
     timeline.check();
     const signature = await stat(this.binary!);
-    if (`${signature.size}:${signature.mtimeMs}` !== this.stamp) throw new RecallError('rg_dependency_changed', 'The verified rg executable changed; reload the plugin.');
+    if (`${signature.size}:${signature.mtimeMs}` !== this.stamp) throw new RecallError('rg_dependency_changed', 'The verified rg executable changed. Rerun the CLI comparison with the verified binary.');
   }
   async validate(terms: SearchTerms, timeline: CallTimeline): Promise<void> {
     await this.initialize(timeline);

@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadLayeredEnv } from '@deepseek-ai/dsh-app-boot';
 import { runProfile } from '@deepseek-ai/dsh/profile-boot';
+import { waitForRecallPlugin } from '../../../support/wait-for-recall.mjs';
 import { RecallBudgetService, RecallCallController, loadRecallConfig, nativeSchema, recallResult, renderRecall, currentInteraction } from '../../../lib/index.js';
 import { scriptedModel, human, recovery } from '../../../support/fixtures/scripted-model.mjs';
 import { replace } from '../../../support/fixtures/control.mjs';
@@ -11,8 +12,7 @@ const timer = setTimeout(() => process.exit(1), 45000);
 let runtime;
 try {
   runtime = await runProfile({ environment: loadLayeredEnv('recall-budget-recovery', process.cwd()), profile: 'web', patchFiles: [process.argv[2]], args: ['--host', '127.0.0.1', '--port', '0', '--no-open'] });
-  // Web startup can finish while this plugin is still loading its persistent state.
-  await [...runtime.ctx.loader.entries()].find(entry => entry.options.id === 'recall')?.fiber.await();
+  await waitForRecallPlugin(runtime.ctx);
   const ctx = runtime.ctx, [mode, phase] = process.argv[3].split(':'), id = `budget-crash-${phase}`;
   let actions = 0;
   const model = scriptedModel(ctx);

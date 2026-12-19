@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { RecallBudgetService, businessLedgerRecord, pageTokens, renderedTokens, resultGuidance, loadRecallConfig } from '../../lib/index.js';
+import { RecallBudgetService, businessLedgerRecord, completionEnvelope, pageTokens, renderedTokens, resultGuidance, loadRecallConfig } from '../../lib/index.js';
+
+test('sizing a draft without live balances preserves the envelope and independent messages', () => {
+  const notice = resultGuidance({ budget: { closed: true }, allowed_actions: [] }).message;
+  for (const [closed, shared_remaining, allowed_actions] of [
+    [false, 3, ['read']], [false, 0, ['search_next']], [false, 0, []], [true, 2, []],
+  ]) for (const message of [undefined, '非额度提示', 'context\n\n' + notice]) {
+    const draft = { status: 'ok', items: [], message };
+    const completed = resultGuidance({ ...draft, budget: { closed, shared_remaining }, allowed_actions });
+    assert.deepEqual(completionEnvelope(draft), completionEnvelope(completed));
+  }
+});
 
 test('page envelope dominates every action subset, notice and safe integer width', () => {
   const actions = ['search', 'attach_old_search', 'read', 'read_next', 'search_next', 'other_query_next'];

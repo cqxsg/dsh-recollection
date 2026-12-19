@@ -3,12 +3,15 @@ import { HarnessError } from '@deepseek-ai/dsh-llm';
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import { indexExecutions } from './executions.js';
+import { READ_TOOL_NAME, SEARCH_TOOL_NAME } from '../tool-names.js';
 
 export interface InteractionIdentity {
   readonly sessionId: string;
   readonly interactionId: string;
   readonly anchorSeq: number;
 }
+
+export const interactionKey = (identity: InteractionIdentity): string => JSON.stringify([identity.sessionId, identity.interactionId]);
 
 export interface CallIdentity {
   readonly kind: 'direct' | 'ptc';
@@ -94,27 +97,42 @@ function callArguments(event: CallStart): unknown {
   try { return raw ? JSON.parse(raw) : {}; }
   catch { return raw; }
 }
-/** A generated value is not delivery: require an accepted native result/log with intact recall JSON. */
-export function successfulRecallContent(content: unknown): boolean {
+/** Check the called tool's success marker and required top-level fields only. */
+export function successfulRecallContent(name: string, content: unknown): boolean {
   if (!Array.isArray(content) || content[0]?.type !== 'text') return false;
-  try { const value = JSON.parse(content[0].text); return value.status === 'ok' && (value.scanComplete === true || typeof value.readComplete === 'boolean'); } catch { return false; }
+  try {
+    const value = JSON.parse(content[0].text);
+    if (value?.status !== 'ok' || !Array.isArray(value.items) || !Array.isArray(value.allowed_actions)
+      || value.budget === null || typeof value.budget !== 'object' || Array.isArray(value.budget)) return false;
+    return name === SEARCH_TOOL_NAME ? value.scanComplete === true
+      : name === READ_TOOL_NAME && typeof value.readComplete === 'boolean';
+  } catch { return false; }
 }
-/** Terminal native history exists even when a result was blocked, cancelled or replaced. */
-export function nativeCallSettled(exec: ToolExecution, call: Pick<CallIdentity, 'kind' | 'eventSeq' | 'callId' | 'rootCallId'>): boolean {
-  return indexExecutions(exec.agent!.session.snapshotEvents()).results.has(call.eventSeq);
-}
-export function nativeCallDelivered(exec: ToolExecution, call: Pick<CallIdentity, 'kind' | 'eventSeq' | 'callId' | 'rootCallId'>): boolean {
-  const event = indexExecutions(exec.agent!.session.snapshotEvents()).results.get(call.eventSeq);
-  const message = event?.type === 'tool/result' ? event.data.message : event?.data;
-  return !message?.isError && successfulRecallContent(message?.content);
+/** Use for one synchronous decision. Admission above the inherited prefix and
+ * post-flush feedback must never share an event snapshot. */
+export function nativeCallChecks(session: Session) {
+  let index: ReturnType<typeof indexExecutions> | undefined;
+  const executions = () => index ??= indexExecutions(session.snapshotEvents());
+  return {
+    // Blocked or replaced results settle a call without delivering a page.
+    settled: (call: Pick<CallIdentity, 'eventSeq'>) => executions().results.has(call.eventSeq),
+    delivered(call: Pick<CallIdentity, 'eventSeq' | 'name'>) {
+      const event = executions().results.get(call.eventSeq);
+      const message = event?.type === 'tool/result' ? event.data.message : event?.data;
+      return !message?.isError && successfulRecallContent(call.name, message?.content);
+    },
+    invalidFeedback(previous: CallIdentity & { code?: string | undefined }, current: CallIdentity) {
+      if (!previous.code || previous.eventSeq >= current.eventSeq) return false;
+      return invalidFeedback(executions(), previous, current);
+    },
+  };
 }
 
 /** Only feedback available before this request can establish an uncorrected repeat. */
-export function nativeInvalidFeedback(session: Session, previous: CallIdentity & { code?: string | undefined }, current: CallIdentity): boolean {
-  if (!previous.code || previous.eventSeq >= current.eventSeq) return false;
+function invalidFeedback({ results, rootByDispatch }: ReturnType<typeof indexExecutions>,
+  previous: CallIdentity & { code?: string | undefined }, current: CallIdentity): boolean {
   // Direct calls in one model step were decided together. Within one PTC root,
   // a later dispatch can instead be a decision made after reading SDK feedback.
-  const { results, rootByDispatch } = indexExecutions(session.snapshotEvents());
   const previousRoot = rootByDispatch.get(previous.eventSeq);
   if (previous.turn === current.turn && previous.step === current.step
     && !(previousRoot !== undefined && previousRoot === rootByDispatch.get(current.eventSeq))) return false;

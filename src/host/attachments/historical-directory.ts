@@ -22,25 +22,47 @@ export function historicalDirectory(header: SessionHeader, events: readonly Sess
   return lo ? points[lo - 1]!.cwd : directory(header.cwd);
 }
 
-/** Pair a direct native result to one original declaration, not just a reused call ID. */
-export function resultDeclarations(events: readonly SessionEvent[], result: SessionEvent): Extract<SessionEvent, { type: 'assistant/message' }>[] {
-  if (result.type !== 'tool/result' || result.surfaceOp !== 'append') return [];
-  const calls = (result.sourceEventSeqs ?? []).map(seq => events[seq]).filter(e => e?.type === 'tool/call'
-    && e.seq < result.seq && e.data.callId === result.data.message.toolCallId && e.data.turn === result.data.turn && e.data.step === result.data.step);
-  if (calls.length !== 1) return [];
-  const call = calls[0]!;
-  if (call.type !== 'tool/call') return [];
-  const declarations = events.slice(0, call.seq).filter((event): event is Extract<SessionEvent, { type: 'assistant/message' }> => event.type === 'assistant/message'
-    && event.surfaceOp === 'append' && event.data.turn === call.data.turn && event.data.step === call.data.step
-    && event.data.message.content.filter(b => b.type === 'tool-call' && b.id === call.data.callId && b.name === call.data.name && b.arguments === call.data.arguments).length === 1);
-  return declarations.length === 1 ? declarations : [];
+/** Count all declarations, executions and original results for this key before
+ * comparing arguments. A conflicting path must not hide a duplicate ID. */
+export function toolPair(events: readonly SessionEvent[], turn: number, step: number, callId: string) {
+  let declaration: SessionEvent<'assistant/message'> | undefined, blockIndex = -1;
+  let call: SessionEvent<'tool/call'> | undefined, result: SessionEvent<'tool/result'> | undefined;
+  for (const event of events) {
+    if (event.type !== 'assistant/message' && event.type !== 'tool/call' && event.type !== 'tool/result') continue;
+    if (event.data.turn !== turn || event.data.step !== step) continue;
+    if (event.type === 'tool/call') {
+      if (event.data.callId !== callId) continue;
+      if (call) return;
+      call = event;
+    } else if (event.surfaceOp === 'append' && event.type === 'assistant/message') {
+      for (const [index, block] of event.data.message.content.entries()) {
+        if (block.type !== 'tool-call' || block.id !== callId) continue;
+        if (declaration) return;
+        declaration = event; blockIndex = index;
+      }
+    } else if (event.surfaceOp === 'append' && event.type === 'tool/result' && event.data.message.toolCallId === callId) {
+      if (result) return;
+      result = event;
+    }
+  }
+  if (!declaration || !call || !result || declaration.seq >= call.seq || call.seq >= result.seq) return;
+  const block = declaration.data.message.content[blockIndex], source = result.data.message.source;
+  if (block?.type !== 'tool-call' || block.name !== call.data.name || block.arguments !== call.data.arguments
+    || source?.kind !== 'tool' || source.callId !== callId || result.sourceEventSeqs?.filter(seq => seq === call.seq).length !== 1) return;
+  return { declaration, blockIndex, result };
 }
 
 /** Relative tool paths are safe only once execution settled without an intervening directory transition. */
 export function toolDirectory(header: SessionHeader, events: readonly SessionEvent[], declaration: SessionEvent, callId: string, inherited = 0): string | undefined {
-  const results = events.filter(e => e.type === 'tool/result' && e.data.message.toolCallId === callId && resultDeclarations(events, e)[0]?.seq === declaration.seq);
-  if (results.length !== 1) return;
-  const end = results[0]!.seq;
-  if (events.some(e => e.seq > declaration.seq && e.seq <= end && (e.type as string) === 'working-directory/change')) return;
+  if (declaration.type !== 'assistant/message' || declaration.seq < inherited) return;
+  const pair = toolPair(events, declaration.data.turn, declaration.data.step, callId);
+  if (!pair || pair.declaration.seq !== declaration.seq) return;
+  return pairedToolDirectory(header, events, pair, inherited);
+}
+
+export type ToolPair = NonNullable<ReturnType<typeof toolPair>>;
+export function pairedToolDirectory(header: SessionHeader, events: readonly SessionEvent[], pair: ToolPair, inherited: number) {
+  const { declaration } = pair;
+  if (events.some(e => e.seq > declaration.seq && e.seq <= pair.result.seq && (e.type as string) === 'working-directory/change')) return;
   return historicalDirectory(header, events, declaration.seq, inherited);
 }

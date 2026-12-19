@@ -23,7 +23,7 @@ export async function isolatedEnvironment(label, { persistent = false } = {}) {
       await access(join(verifiedRg, 'rg.exe'));
       const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') ?? 'PATH';
       env[pathKey] = verifiedRg + delimiter + (env[pathKey] ?? '');
-    } catch { /* Runtime reports an explicit missing/version error for a caller-provided rg. */ }
+    } catch { /* CLI comparisons report a missing rg when they run. */ }
   }
   Object.assign(env, {
     DSH_HOME: home,

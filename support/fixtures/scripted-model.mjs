@@ -22,7 +22,8 @@ export function scriptedModel(ctx, capabilities = {}) {
   const offStream = ctx.on('llm/stream', async function* (options, next) {
       if (options.provider !== 'recall-fixture' || !isAgentLoopRequest(options)) { yield* next(); return; }
       const agent = ctx.agents.requireInitiator();
-      requests.push({ sessionId: agent.id, seq: agent.session.seq, tools: (options.tools ?? []).map(t => t.name), hasRecallUsage: JSON.stringify(options.messages.filter(m => m.role === 'system')).includes(JSON.stringify(RECALL_USAGE).slice(1, -1)) });
+      const request = capabilities.projectRequest?.(options) ?? options;
+      requests.push({ sessionId: agent.id, seq: agent.session.seq, tools: (request.tools ?? []).map(t => t.name), hasRecallUsage: JSON.stringify(request.messages.filter(m => m.role === 'system')).includes(JSON.stringify(RECALL_USAGE).slice(1, -1)) });
       const replyIndex = replies.findIndex(reply => reply.sessionId === undefined || reply.sessionId === agent.id);
       const reply = replyIndex >= 0 ? replies.splice(replyIndex, 1)[0] : undefined;
       assert.ok(reply, 'unexpected extra model request');

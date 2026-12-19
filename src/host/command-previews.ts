@@ -24,7 +24,8 @@ export function apply(ctx: Context): void {
         return event.data.turn > state.turn ? { ...state, turn: event.data.turn, chosen: false } : state;
       }
       if (event.type !== 'user/message' || state.chosen || event.data.source.kind !== 'user') return state;
-      // Follow the first nonempty human prompt, as the host turn-outline does.
+      // The first nonblank native user text determines the turn preview.
+      // A bare /recall carries the instruction template even though its preview is empty.
       if (!event.data.content.some(block => block.type === 'text' && block.text.trim())) return state;
       const input = recallCommandInput(event.data.source);
       return { ...state, chosen: true, previews: input === undefined ? state.previews

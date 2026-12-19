@@ -4,7 +4,6 @@ import type { SessionId } from '@deepseek-ai/dsh-session';
 import { fingerprintHistory } from './records.js';
 import { RecallError } from '../protocol.js';
 import type { CallTimeline } from '../runtime/deadline.js';
-import type {} from './history.js';
 
 export function historyPrefix(snapshot: HistorySnapshot, cursor: number): HistorySnapshot {
   if (cursor > snapshot.cursor || cursor < -1 || snapshot.inheritedEventCount > cursor + 1) throw new RecallError('stale_reference', 'Native history no longer contains the fixed range.', true);

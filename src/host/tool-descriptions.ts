@@ -1,4 +1,3 @@
-/** Model-facing usage guidance, tool capabilities, and parameter documentation. */
 export const RECALL_USAGE = `When conversation compaction is triggered, the compacted portion is summarized to retain the main information, and its full original text is removed from the current context. When the current context is insufficient for the task and historical information is needed, you can use recall_search to search this conversation's original historical records and recall_read to read the retrieved records and their context to obtain the needed information.
 
 <recall_guidelines>
@@ -62,7 +61,7 @@ ${search ? `    matchedIn?: Array<"body" | "metadata">;
   }>;`;
 }
 
-export const SEARCH_DESCRIPTION = `Search original historical records from the current conversation that have left the current context. Return matching records with original-text previews, source information, and record references. Search record bodies, tool-call names and arguments, and recorded attachment metadata.
+const searchDetails = `Return matching records with original-text previews, source information, and record references. Search record bodies, tool-call names and arguments, and recorded attachment metadata.
 
 Each search covers a fixed historical range and returns paginated results after the scan finishes.
 
@@ -78,6 +77,9 @@ ${RESULT_CONTINUATION}
 };
 \`\`\`
 matchedIn identifies matches in the body or attachment metadata, so a matching record's body preview may not contain the search terms.`;
+
+export const SEARCH_DESCRIPTION = `Search original historical records from the current conversation that have left the current context. ${searchDetails}`;
+export const FULL_HISTORY_DESCRIPTION = `Search all eligible original records in the current conversation, including messages still in context and the current question. ${searchDetails}`;
 
 export const READ_DESCRIPTION = `Read original historical content referenced by recall_search results. Text is returned in original conversation order and paginated when necessary.
 
@@ -117,7 +119,7 @@ Attachment version states same and different compare the current file with its s
 export const SEARCH_PARAMETERS = {
   action: 'Search operation. `search` starts a search and requires `mode` and `patterns`. `next` retrieves subsequent results; submit only `action` and `cursor`.',
   mode: 'Search mode. `literal` matches literal strings; `regex` matches regular expressions.',
-  patterns: "Search conditions. Provide one or more nonempty strings, combined with OR, preserving leading and trailing whitespace. Regular expressions use the syntax supported by rg's default engine and are case-insensitive by default, with case sensitivity controlled by inline flags in the expression. Matching is confined to one record body or one attachment metadata field.",
+  patterns: "Search conditions. Provide one or more nonempty strings, combined with OR, preserving leading and trailing whitespace. Pattern order does not determine priority. Use a single regular expression to specify priority. Regular expressions use the syntax supported by rg's default engine and are case-insensitive by default, with case sensitivity controlled by inline flags in the expression. Matching is confined to one record body or one attachment metadata field.",
   case_sensitive: 'Controls whether literal searches are case-sensitive. Literal searches are case-insensitive by default.',
   roles: 'Record roles to search. `user` means the user, `assistant` means the assistant, and `tool` means a tool. Match any listed role; omit to include all roles.',
   kinds: 'Record kinds to search. `message` means a message, `tool_call` means a tool invocation, and `tool_result` means a tool result. Match any listed kind; omit to include all kinds. When `roles` is also set, records must satisfy both filters.',

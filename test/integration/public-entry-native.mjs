@@ -5,7 +5,6 @@ import { CallTimeline, currentInteraction, inputSchema, parseRequest } from '../
 import { human } from '../../support/fixtures/scripted-model.mjs';
 import { replace } from '../../support/fixtures/control.mjs';
 
-/** Exercise the public raw definition before changing the production controller. */
 export async function verifyPublicEntry(ctx, h, check) {
   const name = 'recall_entry_probe', entered = [];
   const dispose = ctx.tools.register({

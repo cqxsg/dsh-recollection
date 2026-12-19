@@ -11,11 +11,16 @@ export class CallTimeline {
   private readonly timer: ReturnType<typeof setTimeout>;
   private retries = 0;
   operation: OperationTicket | undefined;
-  constructor(readonly config: RecallConfig, upstream: AbortSignal, private readonly now = () => performance.now()) {
+  readonly config: RecallConfig;
+  constructor(private readonly source: RecallConfig, upstream: AbortSignal, private readonly now = () => performance.now()) {
+    this.config = Object.freeze({ ...source });
     this.started = now();
     this.signal = AbortSignal.any([upstream, this.stop.signal]);
-    this.timer = setTimeout(() => this.stop.abort(new RecallError('business_deadline', 'Recall business deadline reached; no further work is started.')), config.businessMs);
+    this.timer = setTimeout(() => this.stop.abort(new RecallError('business_deadline', 'Recall business deadline reached; no further work is started.')), this.config.businessMs);
   }
+  /** The shared Host settings are fixed at admission, before reservation I/O.
+   * Independently configured engines retain their own options. */
+  settingsFor(engine: RecallConfig) { return engine === this.source ? this.config : engine; }
   elapsed() { return this.now() - this.started; }
   check() {
     if (this.elapsed() >= this.config.businessMs && !this.stop.signal.aborted) this.stop.abort(new RecallError('business_deadline', 'Recall business deadline reached; no further work is started.'));
@@ -33,7 +38,8 @@ export class CallTimeline {
     try { const result = await run(); this.check(); return result; }
     catch (error) {
       this.check();
-      // Only known pre-action resource failures. Unknown/EIO/missing/corrupt errors are not transient.
+      // Callers must ensure replay is safe. A listed error code in the first
+      // eight levels of the cause chain can use the invocation's single retry.
       let cause: any = error, transient = false;
       for (let depth = 0; cause && depth < 8; depth++, cause = cause.cause) if (['EAGAIN', 'EBUSY', 'EMFILE', 'ENFILE'].includes(cause.code)) transient = true;
       if (this.retries || !transient) throw error;

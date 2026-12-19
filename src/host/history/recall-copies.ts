@@ -1,11 +1,16 @@
 import { hasSpillNotice } from '@deepseek-ai/dsh-spill-policy/notice';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { indexExecutions } from '../runtime/executions.js';
+import { READ_TOOL_NAME, SEARCH_TOOL_NAME } from '../tool-names.js';
+
+function isProductTool(name: string): boolean {
+  return name === SEARCH_TOOL_NAME || name === READ_TOOL_NAME;
+}
 
 /** Accept one return expression. Unknown lexical forms leave the original result visible. */
 function directlyReturns(code: unknown, tool: string): boolean {
-  if (typeof code !== 'string') return false;
-  const call = /^\s*return[ \t]+(?:await\s+)?tools\.(recall_search|recall_read)\s*\(/u.exec(code);
+  if (typeof code !== 'string' || !isProductTool(tool)) return false;
+  const call = /^\s*return[ \t]+(?:await\s+)?tools\.(\w+)\s*\(/u.exec(code);
   if (!call || call[1] !== tool) return false;
   const tail = code.slice(call[0].length).replace(/"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'/gu, '0');
   if (/['"\x60/]/u.test(tail)) return false; // Includes templates, comments and regex literals.
@@ -38,7 +43,7 @@ function matchesDisplay(display: string, full: string): boolean {
 /** Native call and result positions for verified, unmodified recall forwards. */
 export function forwardedRecallResults(events: readonly SessionEvent[]) {
   const copies = { calls: new Set<number>(), results: new Set<number>() };
-  if (!events.some(e => e.type === 'tool/ptc-dispatch-start' && (e.data.name === 'recall_search' || e.data.name === 'recall_read'))) return copies;
+  if (!events.some(e => e.type === 'tool/ptc-dispatch-start' && isProductTool(e.data.name))) return copies;
   const { rootByDispatch, results } = indexExecutions(events);
   const onlyChild = new Map<number, number | null>();
   for (const [child, root] of rootByDispatch) onlyChild.set(root, onlyChild.has(root) ? null : child);

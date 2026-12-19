@@ -1,36 +1,43 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 
-// One option definition for the parent launcher and the isolated child.
+// Keep the child process arguments in this order.
+const webFlags = [
+  ['--smoke', 'smoke'],
+  ['--recall-command-browser', 'commandBrowser'],
+  ['--browser', 'browser'],
+  ['--history', 'history'],
+  ['--range', 'range'],
+  ['--records', 'records'],
+  ['--preparation', 'preparation'],
+  ['--scheduling', 'scheduling'],
+  ['--tools', 'tools'],
+  ['--tools-browser', 'toolsBrowser'],
+  ['--protocol', 'protocol'],
+  ['--cursors', 'cursors'],
+  ['--reference-pages', 'referencePages'],
+  ['--compact-output', 'compactOutput'],
+  ['--delivery', 'delivery'],
+  ['--budget', 'budget'],
+  ['--search', 'search'],
+  ['--read', 'read'],
+  ['--attachments', 'attachments'],
+  ['--hashes', 'hashes'],
+  ['--attachment-scheduling', 'attachmentScheduling'],
+  ['--attachment-read', 'attachmentRead'],
+  ['--recall', 'recall'],
+  ['--recall-review', 'recallReview'],
+  ['--recall-concurrency', 'concurrency'],
+  ['--recall-browser', 'recallBrowser'],
+  ['--recall-deadlines', 'deadlines'],
+];
+
 export function readWebOptions(args) {
-  const commandBrowser = args.includes('--recall-command-browser');
-  const browser = args.includes('--browser');
-  const history = args.includes('--history');
-  const range = args.includes('--range');
-  const records = args.includes('--records');
-  const preparation = args.includes('--preparation');
-  const scheduling = args.includes('--scheduling');
-  const toolsBrowser = args.includes('--tools-browser');
-  const protocol = args.includes('--protocol');
-  const cursors = args.includes('--cursors');
-  const referencePages = args.includes('--reference-pages');
-  const compactOutput = args.includes('--compact-output');
-  const delivery = args.includes('--delivery');
-  const budget = args.includes('--budget');
-  const search = args.includes('--search');
-  const read = args.includes('--read');
-  const attachments = args.includes('--attachments');
-  const hashes = args.includes('--hashes');
-  const attachmentScheduling = args.includes('--attachment-scheduling');
-  const attachmentRead = args.includes('--attachment-read');
-  const recallBrowser = args.includes('--recall-browser');
-  const recall = args.includes('--recall') || recallBrowser;
-  const recallReview = args.includes('--recall-review');
-  const concurrency = args.includes('--recall-concurrency');
-  const deadlines = args.includes('--recall-deadlines');
-  const tools = args.includes('--tools') || toolsBrowser;
-  const smoke = args.includes('--smoke') || commandBrowser || browser || history || range || records || preparation || scheduling || tools || protocol || cursors || referencePages || compactOutput || delivery || budget || search || read || recall || recallReview || concurrency || deadlines || attachments || hashes || attachmentScheduling || attachmentRead;
-  return { commandBrowser, browser, history, range, records, preparation, scheduling, toolsBrowser, protocol, cursors, referencePages, compactOutput, delivery, budget, search, read, attachments, hashes, attachmentScheduling, attachmentRead, recallBrowser, recall, recallReview, concurrency, deadlines, tools, smoke };
+  const options = Object.fromEntries(webFlags.map(([flag, key]) => [key, args.includes(flag)]));
+  options.tools ||= options.toolsBrowser;
+  options.recall ||= options.recallBrowser;
+  options.smoke = Object.values(options).some(Boolean);
+  return options;
 }
 
 export function webLabel(options) {
@@ -49,36 +56,7 @@ export function webPatch(options) {
 }
 
 export function webArguments(options) {
-  const { commandBrowser, browser, history, range, records, preparation, scheduling, toolsBrowser, protocol, cursors, referencePages, compactOutput, delivery, budget, search, read, attachments, hashes, attachmentScheduling, attachmentRead, recallBrowser, recall, recallReview, concurrency, deadlines, tools, smoke } = options;
-  return [
-    ...(smoke ? ['--smoke'] : []),
-    ...(commandBrowser ? ['--recall-command-browser'] : []),
-    ...(browser ? ['--browser'] : []),
-    ...(history ? ['--history'] : []),
-    ...(range ? ['--range'] : []),
-    ...(records ? ['--records'] : []),
-    ...(preparation ? ['--preparation'] : []),
-    ...(scheduling ? ['--scheduling'] : []),
-    ...(tools ? ['--tools'] : []),
-    ...(toolsBrowser ? ['--tools-browser'] : []),
-    ...(protocol ? ['--protocol'] : []),
-    ...(cursors ? ['--cursors'] : []),
-    ...(referencePages ? ['--reference-pages'] : []),
-    ...(compactOutput ? ['--compact-output'] : []),
-    ...(delivery ? ['--delivery'] : []),
-    ...(budget ? ['--budget'] : []),
-    ...(search ? ['--search'] : []),
-    ...(read ? ['--read'] : []),
-    ...(attachments ? ['--attachments'] : []),
-    ...(hashes ? ['--hashes'] : []),
-    ...(attachmentScheduling ? ['--attachment-scheduling'] : []),
-    ...(attachmentRead ? ['--attachment-read'] : []),
-    ...(recall ? ['--recall'] : []),
-    ...(recallReview ? ['--recall-review'] : []),
-    ...(concurrency ? ['--recall-concurrency'] : []),
-    ...(recallBrowser ? ['--recall-browser'] : []),
-    ...(deadlines ? ['--recall-deadlines'] : []),
-  ];
+  return webFlags.filter(([, key]) => options[key]).map(([flag]) => flag);
 }
 
 export function webTimeout(options) {

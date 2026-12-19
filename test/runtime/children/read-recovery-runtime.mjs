@@ -5,15 +5,14 @@ import { loadLayeredEnv } from '@deepseek-ai/dsh-app-boot';
 import { runProfile } from '@deepseek-ai/dsh/profile-boot';
 import { currentInteraction } from '../../../lib/index.js';
 import { scriptedModel, human, recovery } from '../../../support/fixtures/scripted-model.mjs';
-import { waitForRecall } from '../../../support/wait-for-recall.mjs';
+import { waitForRecall, waitForRecallPlugin } from '../../../support/wait-for-recall.mjs';
 import { createHistoryFixture } from '../../../support/fixtures/history.mjs';
 import { rangeFixture, text } from '../../../support/fixtures/range.mjs';
 const timer = setTimeout(() => process.exit(1), 45000);
 let runtime;
 try {
   runtime = await runProfile({ environment: loadLayeredEnv('read-recovery', process.cwd()), profile: 'web', patchFiles: [process.argv[2]], args: ['--host', '127.0.0.1', '--port', '0', '--no-open'] });
-  // Web startup can finish while this plugin is still loading its persistent state.
-  await [...runtime.ctx.loader.entries()].find(entry => entry.options.id === 'recall')?.fiber.await();
+  await waitForRecallPlugin(runtime.ctx);
   const ctx = runtime.ctx, mode = process.argv[3], id = 'read-process-source';
   const model = scriptedModel(ctx);
   await waitForRecall(ctx);

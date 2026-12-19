@@ -44,6 +44,36 @@ test('known Unicode, OR, case, whitespace, literal metacharacters and default en
     }
   });
 });
+test('OR lists sort original patterns without reordering alternatives inside a regex', async () => {
+  await call(async timeline => {
+    const spans = async (text, query) => (await matcher.match(record(text), query, timeline)).spans.map(s => [s.start, s.end]);
+    for (const mode of ['literal', 'regex']) {
+      for (const patterns of [['ab', 'a'], ['a', 'ab'], ['ab', 'ab', 'a']]) {
+        const query = terms(patterns, mode);
+        await matcher.validate(query, timeline);
+        assert.deepEqual(await spans('abc abc', query), [[0, 1], [4, 5]]);
+        assert.deepEqual(query.patterns, patterns);
+      }
+    }
+    assert.deepEqual(await spans('abc', terms(['ab|a'], 'regex')), [[0, 2]]);
+    assert.deepEqual(await spans('abc', terms(['a|ab'], 'regex')), [[0, 1]]);
+    // NUL sorts before '.', but its transport spelling '\x00' sorts after it.
+    assert.deepEqual(await spans('\0a', terms(['..', '\0'], 'regex')), [[0, 1]]);
+  });
+});
+test('equivalent OR lists share worker limits and Unicode boundary failures', async () => {
+  await call(async timeline => {
+    const repeated = terms(Array(17_000).fill('a'));
+    await matcher.validate(repeated, timeline);
+    assert.equal((await matcher.match(record('a'), repeated, timeline)).spans.length, 1);
+    for (const patterns of [['.*', '(?m)^'], ['(?m)^', '.*', '.*']]) {
+      await assert.rejects(matcher.match(record('中'), terms(patterns, 'regex'), timeline), e => e.code === 'rg_output_invalid');
+    }
+    for (const patterns of [['aa', 'a'], ['a', 'aa', 'a']]) {
+      await assert.rejects(matcher.match(record('a'.repeat(65_537)), terms(patterns), timeline), e => e.code === 'worker_resource_limit');
+    }
+  });
+});
 test('multiline/CRLF/NUL and cross-block matches retain exact offsets without crossing records', async () => {
   await call(async timeline => {
     const text = '前😀foo\r\nbar\nend';
@@ -76,6 +106,22 @@ test('native metadata values are separately mapped; record IDs, paths and intern
   });
 });
 
+test('Unicode, tool name and arguments share body offsets while attachment fields remain independent', async () => {
+  const r = record(['前😀', '中']);
+  r.blocks.push({ index: 2, path: 'call', content: { type: 'tool-call', name: 'read', arguments: '文' } },
+    { index: 3, path: 'f', content: { type: 'file', attachment: { name: '尾', nested: ['部'] } } });
+  await call(async timeline => {
+    const { spans } = await matcher.match(r, terms(['😀中read文', '文尾', '尾部', '部']), timeline);
+    assert.deepEqual(spans.map(s => [s.field, s.start, s.end, s.byteStart, s.byteEnd]),
+      [['body', 1, 9, 3, 17], ['metadata', 0, 1, 0, 3]]);
+    assert.deepEqual(spans[0].locations.map(l => l.path), ['data.content[0].text', 'data.content[1].text', 'call.name', 'call.arguments']);
+    assert.equal(spans[1].locations[0].path, 'f.attachment.nested.0');
+    const zero = await matcher.match(r, terms(['\\b'], 'regex'), timeline);
+    assert.deepEqual(zero.spans.map(s => [s.start, s.end, s.byteStart, s.byteEnd]),
+      [[0, 0, 0, 0], [1, 1, 3, 3], [3, 3, 7, 7], [0, 0, 0, 0], [0, 0, 0, 0]]);
+  });
+});
+
 test('invalid pattern identities isolate causes and ignore unrelated OR conditions without extra valid-query processes', async () => {
   let launches = 0;
   const counted = new NativeMatcher(undefined, (...args) => { launches++; return spawn(...args); });
@@ -92,6 +138,7 @@ test('invalid pattern identities isolate causes and ignore unrelated OR conditio
     const first = await invalid(['[']);
     assert.equal((await invalid(['valid', '['])).invalidIdentity, first.invalidIdentity);
     assert.equal((await invalid(['[', 'unrelated', 'valid', '['])).invalidIdentity, first.invalidIdentity);
+    assert.equal((await invalid(['[', '('])).invalidIdentity, (await invalid(['(', '[', '('])).invalidIdentity);
     assert.notEqual((await invalid(['(?=needle)'])).invalidIdentity, first.invalidIdentity);
     assert.notEqual((await invalid(['('])).invalidIdentity, first.invalidIdentity);
     assert.notEqual((await invalid(['\ud800'])).invalidIdentity, (await invalid(['\\\0'])).invalidIdentity);

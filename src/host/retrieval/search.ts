@@ -2,15 +2,17 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { RecallError, type SearchRequest, type SearchTerms, type RecallResult, type ResultItem } from '../protocol.js';
-import { logicalQueryId, queryTermsId } from './references.js';
+import { canonicalPatterns, logicalQueryId, queryTermsId } from './references.js';
 import { cursorPlaceholder } from '../state/cursors.js';
-import { argumentsHash, currentInteraction, nativeCallDelivered } from '../runtime/identity.js';
+import { argumentsHash, currentInteraction, nativeCallChecks } from '../runtime/identity.js';
 import type { CanonicalRecord } from '../history/records.js';
 import type { Reservation } from '../state/budget.js';
 import type { RecallConfig } from '../runtime/config.js';
-import { NativeMatcher, recordDocument, type RecordMatch } from './matcher.js';
+import { numericSettings } from '../../shared/settings.js';
+import { NativeMatcher, recordDocument, recordDocumentLength, type RecordMatch } from './matcher.js';
 import type { CallTimeline } from '../runtime/deadline.js';
-import { effectiveSpill, pageBudget, pageTokens, verifyPageOutput } from './output.js';
+import { effectiveSpill, pageBudget, candidateTokens, verifyPageOutput } from './output.js';
+import type { PageCandidate } from '../runtime/guidance.js';
 import { resultGuidance, type BusinessPage } from '../runtime/control.js';
 import { previewWindow, PageReferences } from './items.js';
 import { sourceGaps } from '../history/range.js';
@@ -18,14 +20,17 @@ import { verifyHistoryCut } from '../history/sources.js';
 import type {} from '../history/preparation.js';
 import { retainedBytes, type MemoryHolder } from '../runtime/memory.js';
 
+interface QueryMatch extends RecordMatch { recordIndex: number; }
 interface QueryState {
+  previewTokens: number; searchPageTokens: number; fullHistory: boolean;
   id: string; sessionId: string; terms: SearchTerms; cursor: number; fingerprint: string;
-  gaps: string[]; records: readonly CanonicalRecord[]; matches: RecordMatch[]; scanned: number; complete: boolean; busy: boolean; issued: Set<string>;
+  gaps: string[]; records: readonly CanonicalRecord[]; matches: QueryMatch[]; scanned: number; complete: boolean; busy: boolean; issued: Set<string>;
   memory?: MemoryHolder | undefined;
 }
 /** Per-query concurrency; oversized complete records remain alone. Not a model argument. */
 export const SEARCH_MATCH_BATCH = Object.freeze({ maxRecords: 2, maxTextChars: 65_536 });
-/** Only in-memory result positions. Persistent budget/grants have an independent lifetime. */
+/** Caches records, match spans, scan progress and issued pages in memory.
+ * Persistent budgets and grants have an independent lifetime. */
 export class RecallSearchEngine {
   private readonly queries = new Map<string, QueryState>();
   private readonly incomplete = new Map<string, QueryState>();
@@ -47,7 +52,8 @@ export class RecallSearchEngine {
     const query = this.queries.get(id), identity = currentInteraction(agent.session);
     if (!query?.complete || query.sessionId !== agent.id || !identity) return false;
     const row = this.ctx.recallBudget.state(identity);
-    return [...query.issued].some(page => page !== ignorePage && !row?.calls.some(c => c.page === page && c.state === 'completed' && nativeCallDelivered({ agent } as ToolExecution, c)));
+    const checks = nativeCallChecks(agent.session);
+    return [...query.issued].some(page => page !== ignorePage && !row?.calls.some(c => c.page === page && c.state === 'completed' && checks.delivered(c)));
   }
   inspectNext(request: Extract<SearchRequest, { action: 'next' }>, exec: ToolExecution): { query: string; page: string } {
     const { sessionId, pageId, locator: { queryId: id } } = this.ctx.recallCursors.resolve(request.cursor, exec.agent!.session.id, 'search');
@@ -55,7 +61,8 @@ export class RecallSearchEngine {
     if (!query || query.sessionId !== sessionId || !query.complete || !query.issued.has(pageId)) throw new RecallError('stale_reference', 'Search cursor is no longer available or was not issued for this fixed result list.', true, 'Source refs are verified independently of the search cursor.', pageId);
     const identity = currentInteraction(exec.agent!.session);
     const row = identity && this.ctx.recallBudget.state(identity);
-    if (row?.calls.some(c => c.page === pageId && c.state === 'completed' && nativeCallDelivered(exec, c))) throw new RecallError('duplicate_page', 'This fixed search page has already been returned successfully in this interaction.', true, 'The submitted cursor identifies the already delivered page.', pageId);
+    const checks = nativeCallChecks(exec.agent!.session);
+    if (row?.calls.some(c => c.page === pageId && c.state === 'completed' && checks.delivered(c))) throw new RecallError('duplicate_page', 'This fixed search page has already been returned successfully in this interaction.', true, 'The submitted cursor identifies the already delivered page.', pageId);
     return { query: id, page: pageId };
   }
   async run(request: SearchRequest, exec: ToolExecution, reservation: Reservation, timeline: CallTimeline): Promise<BusinessPage> {
@@ -67,23 +74,31 @@ export class RecallSearchEngine {
       if (!query || !query.complete || !query.issued.has(pageId)) throw new RecallError('stale_reference', 'The fixed search result is no longer available.', true);
       await verifyHistoryCut(this.ctx, sessionId, query.cursor, query.fingerprint, timeline);
     } else {
+      const { compatibilityMode: fullHistory = false, previewTokens, searchPageTokens } = timeline.settingsFor(this.config);
+      const settings = { fullHistory, previewTokens, searchPageTokens };
       // All patterns are validated even for an empty eligible history.
-      await this.matcher.validate(request, timeline);
-      order = request.order;
-      const pendingKey = argumentsHash([reservation.interaction, queryTermsId(request)]);
+      const terms = { ...request, patterns: canonicalPatterns(request.patterns) };
+      await this.matcher.validate(terms, timeline);
+      order = terms.order;
+      const pendingKey = argumentsHash([reservation.interaction, queryTermsId(terms), settings]);
       const pending = this.incomplete.get(pendingKey);
       let verified = false;
       if (pending) query = pending;
       else {
-        const prepared = await timeline.prepare(signal => this.ctx.recallPreparation.wait(sessionId, signal));
-        const records = this.ctx.recallPreparation.records(prepared).filter(r => (!request.roles || request.roles.includes(r.role)) && (!request.kinds || request.kinds.includes(r.kind)));
+        const prepared = await timeline.prepare(signal => this.ctx.recallPreparation.wait(sessionId, signal, fullHistory));
+        const records = this.ctx.recallPreparation.records(prepared).filter(r => (!terms.roles || terms.roles.includes(r.role)) && (!terms.kinds || terms.kinds.includes(r.kind)));
         const gaps = sourceGaps(prepared.batch.range);
-        const id = logicalQueryId(request, [prepared.batch.historyId, records.map(r => [r.id, r.fingerprint]), ...gaps]);
+        // Keep the existing default query identity, including its durable page
+        // grants. A changed layout needs distinct cursor positions.
+        const layout = fullHistory || previewTokens !== numericSettings.previewTokens.default
+          || searchPageTokens !== numericSettings.searchPageTokens.default ? [settings] : [];
+        const id = logicalQueryId(terms, [prepared.batch.historyId, records.map(r => [r.id, r.fingerprint]), ...layout, ...gaps]);
         const existing = this.queries.get(id);
         const prior = this.ctx.recallBudget.state(reservation.interaction);
+        const checks = nativeCallChecks(exec.agent!.session);
         if (existing?.complete && prior?.queries.some(q => q.id === id && q.complete)
-          && prior.calls.some(c => c.query === id && c.state === 'completed' && nativeCallDelivered(exec, c))) throw new RecallError('duplicate_query', 'This search is already complete for the same conditions and effective history range.', true, 'Use its last nextCursor for remaining results, or change the search conditions.', id);
-        query = existing ?? { id, sessionId, terms: request, cursor: prepared.cursor, fingerprint: prepared.fingerprint, gaps, records, matches: [], scanned: 0, complete: false, busy: false, issued: new Set() };
+          && prior.calls.some(c => c.query === id && c.state === 'completed' && checks.delivered(c))) throw new RecallError('duplicate_query', 'This search is already complete for the same conditions and effective history range.', true, 'Use its last nextCursor for remaining results, or change the search conditions.', id);
+        query = existing ?? { id, sessionId, terms, ...settings, cursor: prepared.cursor, fingerprint: prepared.fingerprint, gaps, records, matches: [], scanned: 0, complete: false, busy: false, issued: new Set() };
         // wait() just verified this immutable cut. A cached query may have
         // the same eligible records but a different cursor or source proof.
         verified = query.cursor === prepared.cursor && query.fingerprint === prepared.fingerprint;
@@ -104,68 +119,73 @@ export class RecallSearchEngine {
           timeline.check();
           const batch: CanonicalRecord[] = []; let chars = 0;
           for (let at = query.scanned; at < query.records.length && batch.length < SEARCH_MATCH_BATCH.maxRecords; at++) {
-            const record = query.records[at]!, document = recordDocument(record);
-            const size = document.body.length + document.metadata.reduce((n, field) => n + field.text.length, 0);
+            const record = query.records[at]!, size = recordDocumentLength(record);
             if (batch.length && chars + size > SEARCH_MATCH_BATCH.maxTextChars) break;
             batch.push(record); chars += size;
             if (chars >= SEARCH_MATCH_BATCH.maxTextChars) break;
           }
-          // Each process still receives one whole record/metadata field. Drain
-          // every started member even on failure; only a complete ordered batch
-          // publishes progress. Retrying an uncertain batch may redo its members.
+          // Drain every started match, even on failure. Advance in order only
+          // when all matches succeed and fit in memory. A retry may repeat the batch.
           const settled = await Promise.allSettled(batch.map(async record => this.matcher.match(record, query.terms, timeline)));
           timeline.check();
-          const failure = settled.find(result => result.status === 'rejected');
-          if (failure?.status === 'rejected') throw failure.reason;
-          const matches = settled.flatMap(result => result.status === 'fulfilled' && result.value.spans.length ? [result.value] : []);
-          // Admission is all-or-none for the whole confirmed matching batch.
+          const matches: QueryMatch[] = [];
+          for (const [index, result] of settled.entries()) {
+            if (result.status === 'rejected') throw result.reason;
+            // allSettled preserves input positions, including records without hits.
+            const recordIndex = query.scanned + index;
+            if (result.value.spans.length) matches.push({ ...result.value, recordIndex });
+          }
           if (matches.length) query.memory?.add(retainedBytes(matches));
           query.matches.push(...matches);
           query.scanned += batch.length;
+          // Yield between batches so the pool can reconsider competing operations.
           await new Promise<void>(resolve => setImmediate(resolve));
         }
         // page() independently re-observes the cut after matching and publication.
         const result = await this.page(query, order, start, exec, reservation, timeline);
         query.complete = true;
         for (const [key, pending] of this.incomplete) if (pending === query) this.incomplete.delete(key);
-        return { result, query: query.id, hasMore: result.nextCursor !== undefined };
+        return { result, query: query.id, hasMore: result.nextCursor !== undefined, pageTokens: query.searchPageTokens };
       } catch (error) {
         if (error instanceof RecallError && error.code === 'stale_reference') this.drop(query);
         throw error;
       } finally { query.busy = false; }
     }
     const result = await this.page(query, order, start, exec, reservation, timeline);
-    return { result, query: query.id, hasMore: result.nextCursor !== undefined };
+    return { result, query: query.id, hasMore: result.nextCursor !== undefined, pageTokens: query.searchPageTokens };
   }
   private async page(query: QueryState, order: SearchTerms['order'], start: number, exec: ToolExecution, reservation: Reservation, timeline: CallTimeline): Promise<RecallResult> {
     const references = new PageReferences(this.ctx.recallReferences, this.ctx.get('recallAttachments'));
-    const byId = new Map(query.records.map(r => [r.id, r]));
-    const hits = order === 'newest' ? [...query.matches].reverse() : query.matches;
+    const hits = query.matches;
     if (!Number.isSafeInteger(start) || start < 0 || (start >= hits.length && start !== 0)) throw new RecallError('stale_reference', 'Search cursor is outside this fixed list.', true);
-    const limit = pageBudget(this.config, 'search', effectiveSpill(this.ctx, exec));
-    const build = (items: ResultItem[], end: number): RecallResult => resultGuidance({
+    const limit = pageBudget(timeline.config, 'search', effectiveSpill(this.ctx, exec), query.searchPageTokens);
+    const draft = (items: ResultItem[], end: number): PageCandidate => ({
       status: 'ok', scanComplete: true, sourceComplete: !query.gaps.length, ...(query.gaps.length ? { gaps: query.gaps } : {}), scannedRecords: query.records.length,
       totalHits: hits.length, start, end, remaining: hits.length - end, items,
-      range: 'fixed eligible original records; later additions/compactions are excluded',
+      range: query.fullHistory ? 'all eligible originals in this conversation at search start, including retained messages'
+        : 'fixed eligible original records; later additions/compactions are excluded',
       ...(end < hits.length ? { nextCursor: cursorPlaceholder('search') } : {}),
-      ...this.ctx.recallBudget.previewCompletion(reservation, query.id, end < hits.length),
+    });
+    const build = (items: ResultItem[], end: number) => resultGuidance({
+      ...draft(items, end), ...this.ctx.recallBudget.previewCompletion(reservation, query.id, end < hits.length),
     });
     const items: ResultItem[] = [];
     let end = start;
     while (end < hits.length) {
       timeline.check();
-      const hit = hits[end]!, record = byId.get(hit.recordId)!, text = recordDocument(record).body;
+      const hit = hits[order === 'newest' ? hits.length - 1 - end : end]!;
+      const record = query.records[hit.recordIndex]!, text = recordDocument(record).body;
       const item = (cap: number) => {
         const range = previewWindow(text, hit.spans, cap), value = references.item(record, text.slice(range.start, range.end), range.start, range.end, text.length);
         value.undisplayedMatches = hit.spans.filter(s => s.field === 'body' && (s.start < range.start || s.end > range.end)).length;
         value.matchedIn = [...new Set(hit.spans.map(s => s.field))];
         return value;
       };
-      let candidate = item(this.config.previewTokens);
-      if (pageTokens(build([...items, candidate], end + 1)) > limit) {
+      let candidate = item(query.previewTokens);
+      if (candidateTokens(draft([...items, candidate], end + 1)) > limit) {
         if (items.length) break;
-        let low = 0, high = this.config.previewTokens;
-        while (low < high) { const middle = Math.ceil((low + high) / 2); if (pageTokens(build([item(middle)], end + 1)) <= limit) low = middle; else high = middle - 1; }
+        let low = 0, high = query.previewTokens;
+        while (low < high) { const middle = Math.ceil((low + high) / 2); if (candidateTokens(draft([item(middle)], end + 1)) <= limit) low = middle; else high = middle - 1; }
         candidate = item(low);
         verifyPageOutput(build([candidate], end + 1), limit);
       }

@@ -1,13 +1,13 @@
 import { loadLayeredEnv } from '@deepseek-ai/dsh-app-boot';
 import { runProfile } from '@deepseek-ai/dsh/profile-boot';
+import { waitForRecallPlugin } from '../../../support/wait-for-recall.mjs';
 import { verifyLedger, crashLedger, recoverLedger } from '../../state/ledger-native.mjs';
 
 const timeout = setTimeout(() => { console.error('Recovery validation exceeded 120 seconds'); process.exit(1); }, 120_000);
 let runtime;
 try {
   runtime = await runProfile({ environment: loadLayeredEnv('recall-recovery', process.cwd()), profile: 'web', patchFiles: [process.argv[2]], args: ['--host', '127.0.0.1', '--port', '0', '--no-open'] });
-  // Web startup can finish while this plugin is still loading its persistent state.
-  await [...runtime.ctx.loader.entries()].find(entry => entry.options.id === 'recall')?.fiber.await();
+  await waitForRecallPlugin(runtime.ctx);
   const [mode, phase] = process.argv[3].split(':');
   if (mode === 'verify') await verifyLedger(runtime.ctx);
   else if (mode === 'crash') await crashLedger(runtime.ctx, phase);

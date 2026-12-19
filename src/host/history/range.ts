@@ -2,12 +2,12 @@ import { HarnessError, type ContentBlock } from '@deepseek-ai/dsh-llm';
 import { KNOWN_SESSION_EVENT_TYPES, SESSION_FORMAT_VERSION, isAppendSurfaceEvent, type SessionEvent, type SessionMessageProjection } from '@deepseek-ai/dsh-session';
 import { foldSurface } from './surface.js';
 import type { HistorySnapshot } from './history.js';
-import { DIAGNOSTIC_TOOL_NAME } from '../diagnostics.js';
+import { DIAGNOSTIC_TOOL_NAME, READ_TOOL_NAME, SEARCH_TOOL_NAME } from '../tool-names.js';
 import { forwardedRecallResults } from './recall-copies.js';
 import { userHistoryContent, type commandInputPath } from './user-content.js';
 
 // Exact native identities, never a substring search over historical text.
-const RECALL_TOOLS = new Set(['recall_search', 'recall_read', DIAGNOSTIC_TOOL_NAME]);
+const RECALL_TOOLS = new Set<string>([SEARCH_TOOL_NAME, READ_TOOL_NAME, DIAGNOSTIC_TOOL_NAME]);
 
 export type RangeExitReason =
   | { readonly kind: 'replacement' | 'tool_prune'; readonly eventSeq: number }

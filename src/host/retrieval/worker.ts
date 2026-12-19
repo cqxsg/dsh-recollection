@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { RecallError, type SearchTerms } from '../protocol.js';
 import type { CallTimeline } from '../runtime/deadline.js';
 import { performanceDiagnostics, type PerformanceSpan } from '../runtime/performance.js';
+import { canonicalPatterns } from './references.js';
 
 export const WORKER_LIMITS = Object.freeze({ header: 65536, input: 64 * 1024 * 1024, output: 8 * 1024 * 1024, spans: 65536, cache: 4, allocation: 128 * 1024 * 1024 });
 export const POOL_LIMITS = Object.freeze({ workers: 2, queued: 32, queuedBytes: 64 * 1024 * 1024 });
@@ -15,10 +16,11 @@ const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).di
 export const scalarSafe = (text: string) => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text);
 const nonnegative = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 function normalize(terms: SearchTerms) {
-  const nul = terms.patterns.some(p => p.includes('\0'));
-  if (terms.patterns.some(p => !scalarSafe(p))) throw new RecallError('invalid_pattern', 'Patterns must contain valid Unicode scalar values.', true);
+  const patterns = canonicalPatterns(terms.patterns);
+  const nul = patterns.some(p => p.includes('\0'));
+  if (patterns.some(p => !scalarSafe(p))) throw new RecallError('invalid_pattern', 'Patterns must contain valid Unicode scalar values.', true);
   // NUL-containing literals use escaped regex transport but retain literal case sensitivity.
-  return { fixed: terms.mode === 'literal' && !nul, case_sensitive: terms.mode === 'literal' && terms.case_sensitive, patterns: terms.patterns.map(p => {
+  return { fixed: terms.mode === 'literal' && !nul, case_sensitive: terms.mode === 'literal' && terms.case_sensitive, patterns: patterns.map(p => {
     if (nul && terms.mode === 'literal') return p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\0/g, '\\x00');
     for (let at = p.indexOf('\0'); at >= 0; at = p.indexOf('\0', at + 1)) {
       let slashes = 0; for (let i = at - 1; i >= 0 && p[i] === '\\'; i--) slashes++;
@@ -166,7 +168,8 @@ class WorkerChannel {
 }
 
 interface Queued { text: string; terms: SearchTerms; timeline: CallTimeline; unit: MatchUnit; bytes: number; order: number; trace: PerformanceSpan | undefined; detach(): void; resolve(ranges: Range[]): void; reject(error: unknown): void; }
-/** One pool per Host. Pending requests retain strings, never encoded buffers. */
+/** Each matcher owns a pool. Queued inputs stay as strings. The channel
+ * keeps the encoded bytes until it can validate the response. */
 export class MatchingPool {
   private readonly channels = new Set<WorkerChannel>();
   private readonly queue: Queued[] = [];
@@ -201,7 +204,9 @@ export class MatchingPool {
   private remove(index: number) { const entry = this.queue.splice(index, 1)[0]!; this.queuedBytes -= entry.bytes; entry.detach(); return entry; }
   wake() {
     if (this.disposed || this.scheduled || this.running) return;
-    // Let the just-completed caller submit its next complete unit at its stable FIFO position.
+    // Search yields once between batches. Two turns let it queue the next unit
+    // before dispatch. The previous operation wins ties among queued requests.
+    // Higher priority takes effect at unit boundaries without interrupting active work.
     this.scheduled = this.background(() => setImmediate(() => { this.scheduled = setImmediate(() => {
       this.scheduled = undefined;
       this.running = this.pump().finally(() => {
@@ -228,7 +233,8 @@ export class MatchingPool {
         try {
           entry.timeline.check();
           if (!channel) {
-            // Recheck at worker creation, never per record; fail if the verified file changed.
+            // Check the file stamp at launch. Verify the digest on the pool's
+            // first launch and whenever the size or modification time changes.
             const signature = await stat(this.manifest.executable); entry.timeline.check();
             const stamp = `${signature.size}:${signature.mtimeMs}`;
             if (this.stamp !== stamp && digest(await readFile(this.manifest.executable)) !== this.manifest.sha256) throw new RecallError('worker_dependency_changed', 'Worker executable no longer matches the verified package.');

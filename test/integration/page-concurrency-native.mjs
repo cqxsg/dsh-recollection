@@ -13,6 +13,40 @@ export async function verifyPageConcurrency(ctx) {
   const check = async (label, run) => { await run(); cases.push(label); console.log(`PASS: ${label}`); };
   const state = agent => ctx.recallBudget.state(currentInteraction(agent.session));
   const call = (name, cursor) => ({ name, args: { action: 'next', cursor } });
+  // Direct replacements reach tools/result. A PTC log can change afterwards,
+  // even when the SDK received the original result.
+  async function replaceDelivery(agent, { name, args }, changes, mode = 'native', input = recovery()) {
+    let original, replacement, message;
+    const alter = content => {
+      original = JSON.parse(content[0].text);
+      replacement = JSON.stringify({ ...original, ...changes });
+      return [{ type: 'text', text: replacement }];
+    };
+    if (mode === 'ptc') {
+      setSandboxMode(agent.session, 'read-only');
+      const unmount = agent.ctx.tools.presentAs('ptc');
+      const off = ctx.on('tools/ptc-dispatch-log', async (dispatch, next) => {
+        const content = await next();
+        return dispatch.agent.id === agent.id && dispatch.name === name ? alter(content) : content;
+      });
+      try {
+        const code = `return (await tools.${name}(${JSON.stringify(args)})).status;`;
+        const [outer] = await h.drive(agent, [{ name: 'run_code', args: { code, description: 'Recall continuation' } }], input);
+        assert.equal(outer.data.message.isError, false);
+        message = agent.session.snapshotEvents().findLast(e => e.type === 'tool/ptc-dispatch' && e.data.name === name).data;
+      } finally { await off(); unmount(); }
+    } else {
+      const off = ctx.on('tools/post-execute', async (exec, result, next) => {
+        const decision = await next();
+        return exec.agent?.id === agent.id && exec.name === name ? { kind: 'accept', content: alter(result.content) } : decision;
+      });
+      try { message = (await h.drive(agent, [{ name, args }], input))[0].data.message; }
+      finally { await off(); }
+    }
+    assert.equal(original.status, 'ok'); assert.equal(message.isError, false);
+    assert.equal(message.content[0].text, replacement);
+    return original;
+  }
   async function parallel(agent, name, cursor, count = 2, ptc = false) {
     const engine = name === 'recall_search' ? ctx.recallTools.search : ctx.recallTools.read;
     const raw = engine.run.bind(engine), gate = deferred(); let bodiesEntered = 0, timedOut = false;
@@ -106,24 +140,110 @@ export async function verifyPageConcurrency(ctx) {
       assert.equal((await h.next(agent, first.nextCursor)).value.status, 'ok');
       assert.equal(state(agent).queries[0].free, 0); assert.equal(state(agent).shared, 11); assert.equal(state(agent).actualCalls, 3);
     });
-    await check('PTC SDK retry during delayed log gets in-flight; replaced history then permits a paid retry', async () => {
-      const { agent } = await h.seed('page-ptc-log', bodies()), first = (await h.search(agent)).value;
-      const gate = deferred(); let delayed = false, timedOut = false;
+    for (const mode of ['native', 'ptc']) for (const name of ['recall_search', 'recall_read']) {
+      const search = name === 'recall_search';
+      const wrongTool = search ? { scanComplete: undefined, readComplete: false } : { readComplete: undefined, scanComplete: true };
+      for (const [fault, changes] of [['wrong-tool', wrongTool], ['missing-budget', { budget: undefined }]]) {
+        await check(`${mode} ${name} ${fault} JSON retains its charge and permits a retry`, async () => {
+          const { agent } = await h.seed(`page-${mode}-${name}-${fault}`, search ? bodies() : ['needle ' + 'a'.repeat(23000)]);
+          const hits = (await h.search(agent)).value;
+          const first = search ? hits : (await h.read(agent, hits.items[0].ref)).value;
+          assert.ok(first.nextCursor);
+          const request = call(name, first.nextCursor);
+          const original = await replaceDelivery(agent, request, changes, mode);
+          const charged = state(agent).calls.at(-1);
+          assert.equal(charged.kind, mode === 'ptc' ? 'ptc' : 'direct');
+          assert.equal(charged.state, 'completed'); assert.equal(charged.charge, search ? 'free' : 'shared');
+          const retry = (await h.drive(agent, [request]))[0].value;
+          assert.equal(retry.status, 'ok'); assert.deepEqual(retry.items, original.items);
+          if (!search) assert.equal(retry.readComplete, false);
+          const row = state(agent);
+          assert.equal(row.queries[0].free, 0); assert.equal(row.shared, search ? 11 : 8);
+          assert.equal(row.actualCalls, search ? 3 : 4); assert.equal(row.closed, false);
+          assert.equal((await h.drive(agent, [request]))[0].value.code, 'duplicate_page');
+        });
+      }
+    }
+    await check('missing or mistyped result fields leave the read cursor available', async () => {
+      const { agent } = await h.seed('page-result-shape', ['needle ' + 'a'.repeat(23000)]);
+      const hit = (await h.search(agent)).value.items[0];
+      const first = (await h.read(agent, hit.ref)).value, request = call('recall_read', first.nextCursor);
+      for (const changes of [{ items: undefined }, { items: {} }, { allowed_actions: undefined }, { allowed_actions: 'read' },
+        { budget: null }, { budget: [] }, { readComplete: 0 }]) {
+        await replaceDelivery(agent, request, changes);
+      }
+      assert.equal((await h.drive(agent, [request]))[0].value.status, 'ok');
+      assert.equal(state(agent).shared, 2); assert.equal(state(agent).closed, false);
+    });
+    await check('replaced first search page permits a reordered retry without a second grant', async () => {
+      const { agent } = await h.seed('page-first-replaced', bodies());
+      const args = { action: 'search', mode: 'literal', patterns: ['needle 1', 'needle'] };
+      const first = await replaceDelivery(agent, { name: 'recall_search', args }, { scanComplete: false }, 'native', human('find'));
+      // Spend one grant using the retained cursor without delivering a valid page.
+      await replaceDelivery(agent, call('recall_search', first.nextCursor), { items: undefined });
+      assert.equal(state(agent).queries[0].free, 1);
+      const retry = (await h.search(agent, recovery(), ['needle', 'needle 1'])).value;
+      assert.equal(retry.status, 'ok'); assert.deepEqual(retry.items, first.items);
+      const row = state(agent);
+      assert.equal(row.queries.length, 1); assert.equal(row.queries[0].free, 1);
+      assert.equal(row.searches, 4); assert.equal(row.shared, 10);
+      assert.equal((await h.search(agent, recovery(), args.patterns)).value.code, 'duplicate_query');
+    });
+    await check('a replaced last page keeps search visible when only one free page remains', async () => {
+      const { agent } = await h.seed('page-last-replaced', Array.from({ length: 8 }, (_, i) => `needle ${i} ` + 'x'.repeat(900)));
+      const budget = ctx.recallBudget, undo = replace(budget, 'config', { ...budget.config, shared: 1 });
+      let first;
+      try { first = (await h.search(agent)).value; } finally { undo(); }
+      const last = await replaceDelivery(agent, call('recall_search', first.nextCursor), { scanComplete: undefined, readComplete: false });
+      assert.equal(last.nextCursor, undefined);
+      const row = state(agent), query = row.queries[0];
+      assert.equal(row.shared, 0); assert.equal(query.free, 1);
+      const visible = () => ctx.tools.schemas(agent).some(t => t.name === 'recall_search');
+      assert.equal(ctx.recallTools.search.canContinue(agent, query.id), true); assert.equal(visible(), true);
+      const retry = (await h.next(agent, first.nextCursor)).value;
+      assert.equal(retry.status, 'ok'); assert.deepEqual(retry.items, last.items); assert.deepEqual(retry.allowed_actions, []);
+      assert.equal(state(agent).queries[0].free, 0);
+      assert.equal(ctx.recallTools.search.canContinue(agent, query.id), false); assert.equal(visible(), false);
+    });
+    await check('an empty search result is delivered and rejects duplicates', async () => {
+      const { agent } = await h.seed('page-empty', ['unrelated']);
+      const first = (await h.search(agent)).value;
+      assert.equal(first.status, 'ok'); assert.deepEqual(first.items, []);
+      assert.equal((await h.search(agent, recovery())).value.code, 'duplicate_query');
+    });
+    for (const stage of ['result', 'history']) await check(`PTC retry before logging: replacement at ${stage}`, async () => {
+      const { agent } = await h.seed(`page-ptc-log-${stage}`, bodies()), first = (await h.search(agent)).value;
+      const gate = deferred(); let delayed = false, timedOut = false, completed = 0;
       const timer = setTimeout(() => { timedOut = true; gate.resolve(); }, 5000);
+      const post = ctx.on('tools/post-execute', async (exec, _result, next) => {
+        const decision = await next();
+        if (stage !== 'result' || exec.agent?.id !== agent.id || exec.name !== 'recall_search' || completed !== 1) return decision;
+        const text = JSON.stringify({ status: 'ok', readComplete: false, items: [], allowed_actions: [], budget: {} });
+        return { kind: 'accept', content: [{ type: 'text', text }] };
+      });
       const log = ctx.on('tools/ptc-dispatch-log', async (dispatch, next) => {
         if (dispatch.agent.id !== agent.id || dispatch.name !== 'recall_search' || delayed) return next();
-        delayed = true; await gate.promise; return [{ type: 'text', text: 'Injected omitted page content' }];
+        delayed = true; await gate.promise;
+        return stage === 'history' ? [{ type: 'text', text: 'Injected omitted page content' }] : next();
       });
-      const off = ctx.on('tools/execute', async (exec, next) => { const result = await next(); if (exec.agent?.id === agent.id && result.value?.code === 'page_in_flight') gate.resolve(); return result; });
+      const off = ctx.on('tools/execute', async (exec, next) => {
+        const result = await next();
+        if (exec.agent?.id === agent.id && exec.name === 'recall_search' && ++completed === 2) gate.resolve();
+        return result;
+      });
       setSandboxMode(agent.session, 'read-only'); const unmount = agent.ctx.tools.presentAs('ptc');
       try {
         const args = JSON.stringify({ action: 'next', cursor: first.nextCursor });
-        const [result] = await h.drive(agent, [{ name: 'run_code', args: { code: `const a=await tools.recall_search(${args}); const b=await tools.recall_search(${args}); return [a.status,b.code];`, description: 'Retry before page log' } }]);
+        const [result] = await h.drive(agent, [{ name: 'run_code', args: { code: `const a=await tools.recall_search(${args}); const b=await tools.recall_search(${args}); return [a.status,b.code ?? b.status];`, description: 'Retry before page log' } }]);
         assert.equal(result.data.message.isError, false); assert.equal(timedOut, false); assert.ok(delayed);
-        assert.equal(state(agent).calls.at(-1).code, 'page_in_flight'); assert.equal(state(agent).closed, false);
-      } finally { clearTimeout(timer); gate.resolve(); await log(); await off(); unmount(); }
-      assert.equal((await h.next(agent, first.nextCursor)).value.status, 'ok');
-      assert.equal(state(agent).actualCalls, 4); assert.equal(state(agent).shared, 10); assert.equal(state(agent).paidPages, 1);
+        assert.equal(state(agent).calls.at(-1).code, stage === 'result' ? 'OK' : 'page_in_flight');
+        assert.equal(state(agent).closed, false);
+      } finally { clearTimeout(timer); gate.resolve(); await post(); await log(); await off(); unmount(); }
+      const retry = (await h.next(agent, first.nextCursor)).value;
+      if (stage === 'result') assert.equal(retry.code, 'duplicate_page');
+      else assert.equal(retry.status, 'ok');
+      assert.equal(state(agent).actualCalls, 4); assert.equal(state(agent).shared, 10);
+      assert.equal(state(agent).paidPages, stage === 'result' ? 0 : 1);
     });
     await check('failed native history append releases the claim at idle and allows a charged retry', async () => {
       const { agent } = await h.seed('page-append-failure', bodies()), first = (await h.search(agent)).value;
