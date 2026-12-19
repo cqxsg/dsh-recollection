@@ -10,10 +10,11 @@ Proactive recall for DeepSeek Harness. Even when context compaction causes AI to
 
 `dsh-recollection` does not rely on prior long-term memory extraction or consolidation, nor does it require deciding in advance which parts of the conversation are worth remembering. It focuses on helping AI revisit original records whenever needed, either on its own or alongside other long-term memory systems.
 
-- **Autonomous recall**: AI decides when to revisit history and retrieves missing context and details, making recall a natural part of conversations and work.
-- **Original records**: Revisit earlier agreements, key details, and the rationale behind decisions in their original conversational context.
-- **On-demand retrieval**: Find relevant records first, then expand only what you need to keep context usage low.
-- **`/recall` command**: Explicitly ask the model to recall history. Use `/recall <what you want to recall>` to specify a target.
+- **Autonomous recall** — AI decides when to revisit history and retrieves missing context and details, making recall a natural part of conversations and work.
+- **Original records** — Revisit earlier agreements, key details, and the rationale behind decisions in their original conversational context.
+- **On-demand retrieval** — Find relevant records first, then expand only what you need to keep context usage low.
+- **Plugin compatibility** — Works alongside third-party context compaction plugins such as [billion-context](https://github.com/ranxianglei/billion-context). Enable Compatibility mode to let AI continue retrieving original messages from the conversation.
+- **`/recall` command** — Explicitly ask the model to recall history. Use `/recall <what you want to recall>` to specify a target.
 
 ## Quick start
 
@@ -149,7 +150,9 @@ The test uses synthetic records with an average text body of approximately 2 KB.
 ## Notes
 
 - **DSH compatibility** — Plugin versions `0.3.0` and later support DSH `0.3.x` and remain compatible with DSH `0.2.x` starting from `0.2.1-rc.1`.
-- **Validated versions** — npm / Web validated with `0.2.1-rc.1`, from `0.2.1-rc.4` through `0.2.2-rc.3`, and with `0.2.2-rc.5` and `0.3.0-rc.1`; Desktop validated with `0.2.2-rc.3`. Validation of `0.2.2-alpha.2` was blocked by a host agent preset defect. Other versions have not been individually validated.
+- **Validated versions**
+  - **npm / Web** — `0.2.1-rc.1`, `0.2.1-rc.4` through `0.2.2-rc.3`, `0.2.2-rc.5`, `0.3.0-rc.1`, and `0.3.0-rc.3`. Validation of `0.2.2-alpha.2` was blocked by a host agent preset defect.
+  - **Desktop** — `0.2.2-rc.3` and `0.3.0-rc.4`.
 - **Node.js** — Requires `22.19.0` or later. Validated with `22.19.0`, `24.9.0`, `24.14.0`, and `24.21.0`.
 - **Platform** — Windows x64.
 - **Recall scope** — Recall currently covers the current session. Cross-session recall is planned.
